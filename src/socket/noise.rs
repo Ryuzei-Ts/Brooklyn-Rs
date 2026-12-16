@@ -90,7 +90,8 @@ impl ConnectionSupervisor {
         F: Fn(BinaryNode) + Send + Sync + 'static,
     {
         let (status_tx, status_rx) = mpsc::channel::<String>(32);
-        let (stop_tx, mut stop_rx) = mpsc::channel::<()>(1);
+        let (stop_tx, stop_rx) = mpsc::channel::<()>(1);
+        let stop_rx = Arc::new(Mutex::new(stop_rx));
         let transport_slot = self.active_transport.clone();
         let stop_slot = self.stop_tx.clone();
         let on_node = Arc::new(on_node);
@@ -100,12 +101,17 @@ impl ConnectionSupervisor {
             let mut attempt: u32 = 0;
 
             loop {
+                let stop_rx_main = stop_rx.clone();
+                let stop_rx_session = stop_rx.clone();
                 tokio::select! {
-                    _ = stop_rx.recv() => {
+                    _ = async {
+                        let mut rx = stop_rx_main.lock().await;
+                        let _ = rx.recv().await;
+                    } => {
                         let _ = status_tx.send("close".into()).await;
                         break;
                     }
-                    res = Self::run_single_session(&payload, transport_slot.clone(), status_tx.clone(), on_node.clone(), &mut stop_rx) => {
+                    res = Self::run_single_session(&payload, transport_slot.clone(), status_tx.clone(), on_node.clone(), stop_rx_session) => {
                         *transport_slot.lock().await = None;
                         if let Err(e) = res {
                             tracing::warn!("Sesión finalizada con error: {e}");
@@ -113,8 +119,12 @@ impl ConnectionSupervisor {
                         let _ = status_tx.send("close".into()).await;
                         attempt = attempt.saturating_add(1);
                         let backoff_secs = (2u64.pow(attempt.min(5))).min(30);
+                        let stop_rx_backoff = stop_rx.clone();
                         tokio::select! {
-                            _ = stop_rx.recv() => break,
+                            _ = async {
+                                let mut rx = stop_rx_backoff.lock().await;
+                                let _ = rx.recv().await;
+                            } => break,
                             _ = tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)) => {
                                 let _ = status_tx.send("connecting".into()).await;
                             }
@@ -132,7 +142,7 @@ impl ConnectionSupervisor {
         transport_slot: Arc<Mutex<Option<Arc<NoiseTransport>>>>,
         status_tx: mpsc::Sender<String>,
         on_node: Arc<F>,
-        stop_rx: &mut mpsc::Receiver<()>,
+        stop_rx: Arc<Mutex<mpsc::Receiver<()>>>,
     ) -> Result<()>
     where
         F: Fn(BinaryNode) + Send + Sync + 'static,
@@ -149,7 +159,7 @@ impl ConnectionSupervisor {
         transport_slot: Arc<Mutex<Option<Arc<NoiseTransport>>>>,
         status_tx: mpsc::Sender<String>,
         on_node: Arc<F>,
-        stop_rx: &mut mpsc::Receiver<()>,
+        stop_rx: Arc<Mutex<mpsc::Receiver<()>>>,
     ) -> Result<()>
     where
         F: Fn(BinaryNode) + Send + Sync + 'static,
@@ -174,8 +184,12 @@ impl ConnectionSupervisor {
         let mut buffer = BytesMut::with_capacity(8192);
 
         loop {
+            let stop_rx_ws = stop_rx.clone();
             tokio::select! {
-                _ = stop_rx.recv() => {
+                _ = async {
+                    let mut rx = stop_rx_ws.lock().await;
+                    let _ = rx.recv().await;
+                } => {
                     let _ = ws_stream.close(None).await;
                     break;
                 }
