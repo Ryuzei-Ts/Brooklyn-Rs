@@ -68,6 +68,84 @@ message ClientPayload {
   ConnectReason connectReason = 13;
 }
 
+message MessageKey {
+  string remoteJid = 1;
+  bool fromMe = 2;
+  string id = 3;
+  string participant = 4;
+}
+
+message ContextInfo {
+  string stanzaId = 1;
+  string participant = 2;
+  Message quotedMessage = 3;
+  repeated string mentionedJid = 15;
+  bool isForwarded = 22;
+  uint32 expiration = 25;
+}
+
+message ExtendedTextMessage {
+  string text = 1;
+  string matchedText = 2;
+  string description = 5;
+  string title = 6;
+  ContextInfo contextInfo = 17;
+}
+
+message ReactionMessage {
+  MessageKey key = 1;
+  string text = 2;
+  int64 senderTimestampMs = 4;
+}
+
+message PollCreationMessage {
+  message Option {
+    string optionName = 1;
+  }
+  string name = 2;
+  repeated Option options = 3;
+  uint32 selectableOptionsCount = 4;
+  ContextInfo contextInfo = 5;
+}
+
+message InteractiveMessage {
+  message Header {
+    string title = 1;
+    string subtitle = 2;
+    bool hasMediaAttachment = 5;
+  }
+  message Body {
+    string text = 1;
+  }
+  message Footer {
+    string text = 1;
+  }
+  message NativeFlowMessage {
+    message NativeFlowButton {
+      string name = 1;
+      string buttonParamsJson = 2;
+    }
+    repeated NativeFlowButton buttons = 1;
+    string messageParamsJson = 2;
+    int32 messageVersion = 3;
+  }
+  Header header = 1;
+  Body body = 2;
+  Footer footer = 3;
+  NativeFlowMessage nativeFlowMessage = 6;
+  ContextInfo contextInfo = 15;
+}
+
+message FutureProofMessage {
+  Message message = 1;
+}
+
 message Message {
   string conversation = 1;
+  ExtendedTextMessage extendedTextMessage = 6;
+  ReactionMessage reactionMessage = 46;
+  PollCreationMessage pollCreationMessage = 49;
+  FutureProofMessage viewOnceMessage = 37;
+  FutureProofMessage viewOnceMessageV2 = 55;
+  InteractiveMessage interactiveMessage = 61;
 }
