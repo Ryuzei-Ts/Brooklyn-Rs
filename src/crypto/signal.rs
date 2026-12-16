@@ -111,7 +111,7 @@ pub struct PreKeyBundle {
 pub struct ChainState {
     pub chain_key: [u8; 32],
     pub index: u32,
-    pub message_keys: HashMap<u32, [u8; 80]>,
+    pub message_keys: HashMap<u32, Vec<u8>>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -134,7 +134,7 @@ pub struct SenderKeyRecord {
     pub chain_key: [u8; 32],
     pub signing_private: Option<[u8; 32]>,
     pub signing_public: [u8; 32],
-    pub message_keys: HashMap<u32, [u8; 48]>,
+    pub message_keys: HashMap<u32, Vec<u8>>,
 }
 
 fn kdf_rk(root_key: &[u8; 32], dh_out: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
@@ -500,8 +500,10 @@ impl SessionRecord {
         }
 
         let chain = self.recv_chains.get_mut(&their_ratchet).unwrap();
-        let msg_keys = if let Some(mk) = chain.message_keys.remove(&proto.counter) {
-            mk
+        let msg_keys: [u8; 80] = if let Some(mk) = chain.message_keys.remove(&proto.counter) {
+            mk.as_slice()
+                .try_into()
+                .map_err(|_| "Clave de mensaje inválida")?
         } else {
             if proto.counter < chain.index {
                 return Err("Mensaje duplicado".into());
@@ -512,7 +514,7 @@ impl SessionRecord {
             while chain.index < proto.counter {
                 let (next_ck, skipped_mk) = kdf_ck(&chain.chain_key);
                 chain.chain_key = next_ck;
-                chain.message_keys.insert(chain.index, skipped_mk);
+                chain.message_keys.insert(chain.index, skipped_mk.to_vec());
                 chain.index += 1;
             }
             let (next_ck, current_mk) = kdf_ck(&chain.chain_key);
@@ -669,8 +671,10 @@ impl SenderKeyRecord {
             return Err("SenderKey ID no coincide".into());
         }
 
-        let derived = if let Some(d) = self.message_keys.remove(&proto.iteration) {
-            d
+        let derived: [u8; 48] = if let Some(d) = self.message_keys.remove(&proto.iteration) {
+            d.as_slice()
+                .try_into()
+                .map_err(|_| "Clave de grupo inválida")?
         } else {
             if proto.iteration < self.iteration {
                 return Err("Mensaje de grupo antiguo".into());
@@ -681,7 +685,7 @@ impl SenderKeyRecord {
             while self.iteration < proto.iteration {
                 let (next_ck, skipped) = kdf_sender_key(&self.chain_key);
                 self.chain_key = next_ck;
-                self.message_keys.insert(self.iteration, skipped);
+                self.message_keys.insert(self.iteration, skipped.to_vec());
                 self.iteration += 1;
             }
             let (next_ck, current) = kdf_sender_key(&self.chain_key);
