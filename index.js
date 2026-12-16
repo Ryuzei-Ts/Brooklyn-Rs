@@ -6,20 +6,6 @@ const { platform, arch } = process;
 let nativeBinding = null;
 let loadError = null;
 
-function isMusl() {
-  if (!process.report || typeof process.report.getReport !== 'function') {
-    try {
-      const lddPath = require('child_process').execSync('which ldd').toString().trim();
-      return readFileSync(lddPath, 'utf8').includes('musl');
-    } catch {
-      return false;
-    }
-  } else {
-    const { glibcVersionRuntime } = process.report.getReport().header;
-    return !glibcVersionRuntime;
-  }
-}
-
 function getPlatformFile() {
   switch (platform) {
     case 'android':
@@ -35,18 +21,8 @@ function getPlatformFile() {
       if (arch === 'arm64') return 'brooklyn-rs.darwin-arm64.node';
       break;
     case 'linux':
-      if (arch === 'x64') {
-        if (isMusl() && existsSync(join(__dirname, 'brooklyn-rs.linux-x64-musl.node'))) {
-          return 'brooklyn-rs.linux-x64-musl.node';
-        }
-        return 'brooklyn-rs.linux-x64-gnu.node';
-      }
-      if (arch === 'arm64') {
-        if (isMusl() && existsSync(join(__dirname, 'brooklyn-rs.linux-arm64-musl.node'))) {
-          return 'brooklyn-rs.linux-arm64-musl.node';
-        }
-        return 'brooklyn-rs.linux-arm64-gnu.node';
-      }
+      if (arch === 'x64') return 'brooklyn-rs.linux-x64-gnu.node';
+      if (arch === 'arm64') return 'brooklyn-rs.linux-arm64-gnu.node';
       break;
   }
   throw new Error(`Arquitectura no soportada: ${platform}-${arch}`);
