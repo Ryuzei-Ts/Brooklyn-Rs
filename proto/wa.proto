@@ -68,6 +68,24 @@ message ClientPayload {
   ConnectReason connectReason = 13;
 }
 
+message ADVDeviceIdentity {
+  uint32 rawId = 1;
+  uint64 timestamp = 2;
+  uint32 keyIndex = 3;
+}
+
+message ADVSignedDeviceIdentity {
+  bytes details = 1;
+  bytes accountSignatureKey = 2;
+  bytes accountSignature = 3;
+  bytes deviceSignature = 4;
+}
+
+message ADVSignedDeviceIdentityHMAC {
+  bytes details = 1;
+  bytes hmac = 2;
+}
+
 message MessageKey {
   string remoteJid = 1;
   bool fromMe = 2;
@@ -84,12 +102,139 @@ message ContextInfo {
   uint32 expiration = 25;
 }
 
+message SenderKeyDistributionMessage {
+  string groupId = 1;
+  bytes axolotlSenderKeyDistributionMessage = 2;
+}
+
+message ImageMessage {
+  string url = 1;
+  string mimetype = 2;
+  string caption = 3;
+  bytes fileSha256 = 4;
+  uint64 fileLength = 5;
+  uint32 height = 6;
+  uint32 width = 7;
+  bytes mediaKey = 8;
+  bytes fileEncSha256 = 9;
+  string directPath = 11;
+  int64 mediaKeyTimestamp = 12;
+  bytes jpegThumbnail = 16;
+  ContextInfo contextInfo = 17;
+  bool viewOnce = 25;
+}
+
+message ContactMessage {
+  string displayName = 1;
+  string vcard = 16;
+  ContextInfo contextInfo = 17;
+}
+
+message LocationMessage {
+  double degreesLatitude = 1;
+  double degreesLongitude = 2;
+  string name = 3;
+  string address = 4;
+  string url = 5;
+  bool isLive = 6;
+  bytes jpegThumbnail = 16;
+  ContextInfo contextInfo = 17;
+}
+
 message ExtendedTextMessage {
   string text = 1;
   string matchedText = 2;
   string description = 5;
   string title = 6;
   ContextInfo contextInfo = 17;
+}
+
+message DocumentMessage {
+  string url = 1;
+  string mimetype = 2;
+  string title = 3;
+  bytes fileSha256 = 4;
+  uint64 fileLength = 5;
+  uint32 pageCount = 6;
+  bytes mediaKey = 7;
+  string fileName = 8;
+  bytes fileEncSha256 = 9;
+  string directPath = 10;
+  int64 mediaKeyTimestamp = 11;
+  bytes jpegThumbnail = 16;
+  ContextInfo contextInfo = 17;
+}
+
+message AudioMessage {
+  string url = 1;
+  string mimetype = 2;
+  bytes fileSha256 = 3;
+  uint64 fileLength = 4;
+  uint32 seconds = 5;
+  bool ptt = 6;
+  bytes mediaKey = 7;
+  bytes fileEncSha256 = 8;
+  string directPath = 9;
+  int64 mediaKeyTimestamp = 10;
+  ContextInfo contextInfo = 17;
+  bytes waveform = 19;
+}
+
+message VideoMessage {
+  string url = 1;
+  string mimetype = 2;
+  bytes fileSha256 = 3;
+  uint64 fileLength = 4;
+  uint32 seconds = 5;
+  bytes mediaKey = 6;
+  string caption = 7;
+  bool gifPlayback = 8;
+  uint32 height = 9;
+  uint32 width = 10;
+  bytes fileEncSha256 = 11;
+  string directPath = 13;
+  int64 mediaKeyTimestamp = 14;
+  bytes jpegThumbnail = 16;
+  ContextInfo contextInfo = 17;
+  bool viewOnce = 24;
+}
+
+message StickerMessage {
+  string url = 1;
+  bytes fileSha256 = 2;
+  bytes fileEncSha256 = 3;
+  bytes mediaKey = 4;
+  string mimetype = 5;
+  uint32 height = 6;
+  uint32 width = 7;
+  string directPath = 8;
+  uint64 fileLength = 9;
+  int64 mediaKeyTimestamp = 10;
+  bool isAnimated = 13;
+  ContextInfo contextInfo = 17;
+}
+
+message ProtocolMessage {
+  enum Type {
+    REVOKE = 0;
+    EPHEMERAL_SETTING = 3;
+    EPHEMERAL_SYNC_RESPONSE = 4;
+    HISTORY_SYNC_NOTIFICATION = 5;
+    APP_STATE_SYNC_KEY_SHARE = 6;
+    APP_STATE_SYNC_KEY_REQUEST = 7;
+    MESSAGE_EDIT = 14;
+  }
+  MessageKey key = 1;
+  Type type = 2;
+  uint32 ephemeralExpiration = 4;
+  Message editedMessage = 14;
+  int64 timestampMs = 15;
+}
+
+message DeviceSentMessage {
+  string destinationJid = 1;
+  Message message = 2;
+  string phash = 3;
 }
 
 message ReactionMessage {
@@ -142,10 +287,20 @@ message FutureProofMessage {
 
 message Message {
   string conversation = 1;
+  SenderKeyDistributionMessage senderKeyDistributionMessage = 2;
+  ImageMessage imageMessage = 3;
+  ContactMessage contactMessage = 4;
+  LocationMessage locationMessage = 5;
   ExtendedTextMessage extendedTextMessage = 6;
+  DocumentMessage documentMessage = 7;
+  AudioMessage audioMessage = 8;
+  VideoMessage videoMessage = 9;
+  ProtocolMessage protocolMessage = 12;
+  StickerMessage stickerMessage = 26;
+  DeviceSentMessage deviceSentMessage = 31;
+  FutureProofMessage viewOnceMessage = 37;
   ReactionMessage reactionMessage = 46;
   PollCreationMessage pollCreationMessage = 49;
-  FutureProofMessage viewOnceMessage = 37;
   FutureProofMessage viewOnceMessageV2 = 55;
   InteractiveMessage interactiveMessage = 61;
 }
