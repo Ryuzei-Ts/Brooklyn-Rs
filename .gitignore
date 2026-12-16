@@ -1,0 +1,6 @@
+target/
+*.node
+*.db
+*.db-shm
+*.db-wal
+node_modules/
