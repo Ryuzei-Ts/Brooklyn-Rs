@@ -1,0 +1,27 @@
+[package]
+name = "brooklyn-rs"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+napi = { version = "2", features = ["async", "tokio_rt"] }
+napi-derive = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = { version = "0.21", features = ["native-tls"] }
+futures-util = "0.3"
+bytes = "1"
+prost = "0.12"
+snow = "0.9"
+curve25519-dalek = "4"
+aes-gcm = "0.10"
+hmac = "0.12"
+sha2 = "0.10"
+rand = "0.8"
+rusqlite = { version = "0.31", features = ["bundled"] }
+
+[build-dependencies]
+napi-build = "2"
+prost-build = "0.12"
