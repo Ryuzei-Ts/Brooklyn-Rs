@@ -280,7 +280,10 @@ pub async fn send_encrypted_proto_message(
 
     let mut buf = BytesMut::with_capacity(1024);
     encode_node(&node, &mut buf);
-    transport.send_encrypted(&buf).await?;
+    transport
+        .send_encrypted(&buf)
+        .await
+        .map_err(|e| e.to_string())?;
 
     Ok(msg_id)
 }
@@ -311,7 +314,10 @@ pub async fn send_receipt_ack(
 
     let mut buf = BytesMut::with_capacity(256);
     encode_node(&node, &mut buf);
-    transport.send_encrypted(&buf).await
+    transport
+        .send_encrypted(&buf)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 pub async fn send_stanza_ack(
@@ -347,7 +353,10 @@ pub async fn send_stanza_ack(
 
     let mut buf = BytesMut::with_capacity(256);
     encode_node(&ack_node, &mut buf);
-    transport.send_encrypted(&buf).await
+    transport
+        .send_encrypted(&buf)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 pub fn unwrap_and_unpad_proto(raw: &[u8]) -> Result<(wa_proto::Message, Option<String>), String> {
