@@ -59,17 +59,24 @@ jobs:
       - name: Build native module
         run: |
           if [ "${{ matrix.use_cross }}" = "true" ]; then
-            cross build --release --target ${{ matrix.target }}
+            npx napi build --platform --release --target ${{ matrix.target }} --cross-compile
           else
-            cargo build --release --target ${{ matrix.target }}
+            npx napi build --platform --release --target ${{ matrix.target }}
           fi
-          cp "target/${{ matrix.target }}/release/libbrooklyn_rs.so" "${{ matrix.node_name }}"
+          npx tsc
+
+      - name: Rename artifact
+        run: |
+          cp brooklyn-rs.linux-*.node ${{ matrix.node_name }} 2>/dev/null || true
 
       - name: Upload binary artifact
         uses: actions/upload-artifact@v4
         with:
           name: node-binary-${{ matrix.target }}
-          path: "${{ matrix.node_name }}"
+          path: |
+            ${{ matrix.node_name }}
+            wrapper/index.js
+            wrapper/index.d.ts
 
   release:
     needs: build
