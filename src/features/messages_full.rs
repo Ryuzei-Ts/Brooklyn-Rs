@@ -119,22 +119,27 @@ pub async fn send_encrypted_proto_message(
         } else {
             let meta = group_cache
                 .get_metadata(iq, transport, &normalized_to, false)
-                .await?;
+                .await
+                .map_err(|e| e.to_string())?;
             meta.participants.into_iter().map(|p| p.id).collect()
         };
 
-        let (skmsg_bytes, dist_opt) =
-            signal.encrypt_group_message(&normalized_to, me_jid, &padded_plain)?;
+        let (skmsg_bytes, dist_opt) = signal
+            .encrypt_group_message(&normalized_to, me_jid, &padded_plain)
+            .map_err(|e| e.to_string())?;
 
         let key = format!("{}::{}", normalized_to, me_jid);
         if let Some(rec) = signal.sender_keys.get(&key) {
-            store.save_sender_key(&key, rec)?;
+            store
+                .save_sender_key(&key, rec)
+                .map_err(|e| e.to_string())?;
         }
 
         if let Some(dist_bytes) = dist_opt {
             let all_devices = device_cache
                 .get_devices_for_jids(iq, transport, &participant_jids)
-                .await?;
+                .await
+                .map_err(|e| e.to_string())?;
             let target_devices: Vec<String> = all_devices
                 .into_iter()
                 .filter(|d| d != me_jid)
@@ -142,7 +147,8 @@ pub async fn send_encrypted_proto_message(
 
             if !target_devices.is_empty() {
                 fetch_and_init_sessions_batch(iq, transport, signal, store, &target_devices)
-                    .await?;
+                    .await
+                    .map_err(|e| e.to_string())?;
 
                 let dist_proto = wa_proto::Message {
                     sender_key_distribution_message: Some(
@@ -208,14 +214,17 @@ pub async fn send_encrypted_proto_message(
         let query_list = vec![normalized_to.clone(), me_jid.to_string()];
         let all_devices = device_cache
             .get_devices_for_jids(iq, transport, &query_list)
-            .await?;
+            .await
+            .map_err(|e| e.to_string())?;
 
         let target_devices: Vec<String> = all_devices
             .into_iter()
             .filter(|d| d != me_jid)
             .collect();
 
-        fetch_and_init_sessions_batch(iq, transport, signal, store, &target_devices).await?;
+        fetch_and_init_sessions_batch(iq, transport, signal, store, &target_devices)
+            .await
+            .map_err(|e| e.to_string())?;
 
         let dsm_proto = wa_proto::Message {
             device_sent_message: Some(Box::new(wa_proto::DeviceSentMessage {
@@ -390,4 +399,4 @@ pub fn unwrap_and_unpad_proto(raw: &[u8]) -> Result<(wa_proto::Message, Option<S
         }
     }
     Ok((msg, dsm_destination))
-}
+            }
