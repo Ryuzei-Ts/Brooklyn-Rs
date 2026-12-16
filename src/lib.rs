@@ -4,12 +4,15 @@ pub mod features;
 pub mod socket;
 pub mod store;
 
-use auth::linking::{handle_pair_device_sign, upload_pre_keys};
+use auth::linking::{handle_pair_device_sign, replenish_pre_keys_if_needed, upload_pre_keys};
 use auth::pairing::{encode_qr_payload, generate_pairing_code_request};
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use crypto::media_crypto::MediaType;
 use crypto::signal::SignalProtocolStore;
 use features::groups::{
-    group_create, group_invite_code, group_participants_update, send_presence_update,
+    group_accept_invite, group_create, group_fetch_all_participating, group_invite_code,
+    group_leave, group_participants_update, group_setting_update, group_update_description,
+    group_update_subject, send_presence_update, GroupCache,
 };
 use features::interactive::{build_native_buttons_message, ButtonItem};
 use features::media_cdn::MediaCdnClient;
@@ -18,10 +21,13 @@ use features::messages_full::{
     unwrap_and_unpad_proto, wrap_view_once,
 };
 use features::moderation::{check_number_exists, report_user_or_message, update_block_status};
+use features::multidevice::DeviceCache;
 use features::newsletter::{
     newsletter_fetch_messages, newsletter_follow, newsletter_react, newsletter_send_text,
     newsletter_unfollow,
 };
+use features::profile::{fetch_blocklist, get_profile_picture, update_profile_status};
+use features::sync_and_retry::{download_and_decompress_history, handle_retry_receipt};
 use napi::bindgen_prelude::*;
 use napi::threadsafe_function::{ErrorStrategy, ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi_derive::napi;
@@ -42,6 +48,112 @@ pub struct BrooklynClient {
     creds: Arc<Mutex<AuthCredentials>>,
     signal: Arc<Mutex<SignalProtocolStore>>,
     cdn: Arc<MediaCdnClient>,
+    device_cache: Arc<DeviceCache>,
+    group_cache: Arc<GroupCache>,
+}
+
+fn serialize_parsed_message(
+    from: &str,
+    participant: Option<&str>,
+    msg_id: &str,
+    proto: &wa_proto::Message,
+) -> serde_json::Value {
+    let mut payload = serde_json::json!({
+        "event": "messages.upsert",
+        "key": {
+            "remoteJid": from,
+            "fromMe": false,
+            "id": msg_id,
+            "participant": participant
+        }
+    });
+
+    if !proto.conversation.is_empty() {
+        payload["type"] = serde_json::json!("text");
+        payload["text"] = serde_json::json!(proto.conversation);
+    } else if let Some(ext) = &proto.extended_text_message {
+        payload["type"] = serde_json::json!("text");
+        payload["text"] = serde_json::json!(ext.text);
+        if let Some(ctx) = &ext.context_info {
+            payload["mentions"] = serde_json::json!(ctx.mentioned_jid);
+            if !ctx.stanza_id.is_empty() {
+                payload["quotedId"] = serde_json::json!(ctx.stanza_id);
+            }
+        }
+    } else if let Some(img) = &proto.image_message {
+        payload["type"] = serde_json::json!("image");
+        payload["caption"] = serde_json::json!(img.caption);
+        payload["mimetype"] = serde_json::json!(img.mimetype);
+        payload["url"] = serde_json::json!(img.url);
+        payload["mediaKey"] = serde_json::json!(BASE64.encode(&img.media_key));
+    } else if let Some(vid) = &proto.video_message {
+        payload["type"] = serde_json::json!("video");
+        payload["caption"] = serde_json::json!(vid.caption);
+        payload["mimetype"] = serde_json::json!(vid.mimetype);
+        payload["url"] = serde_json::json!(vid.url);
+        payload["mediaKey"] = serde_json::json!(BASE64.encode(&vid.media_key));
+    } else if let Some(aud) = &proto.audio_message {
+        payload["type"] = serde_json::json!("audio");
+        payload["ptt"] = serde_json::json!(aud.ptt);
+        payload["mimetype"] = serde_json::json!(aud.mimetype);
+        payload["url"] = serde_json::json!(aud.url);
+        payload["mediaKey"] = serde_json::json!(BASE64.encode(&aud.media_key));
+    } else if let Some(doc) = &proto.document_message {
+        payload["type"] = serde_json::json!("document");
+        payload["fileName"] = serde_json::json!(doc.file_name);
+        payload["mimetype"] = serde_json::json!(doc.mimetype);
+        payload["url"] = serde_json::json!(doc.url);
+        payload["mediaKey"] = serde_json::json!(BASE64.encode(&doc.media_key));
+    } else if let Some(stk) = &proto.sticker_message {
+        payload["type"] = serde_json::json!("sticker");
+        payload["mimetype"] = serde_json::json!(stk.mimetype);
+        payload["url"] = serde_json::json!(stk.url);
+        payload["mediaKey"] = serde_json::json!(BASE64.encode(&stk.media_key));
+    } else if let Some(loc) = &proto.location_message {
+        payload["type"] = serde_json::json!("location");
+        payload["latitude"] = serde_json::json!(loc.degrees_latitude);
+        payload["longitude"] = serde_json::json!(loc.degrees_longitude);
+        payload["name"] = serde_json::json!(loc.name);
+        payload["address"] = serde_json::json!(loc.address);
+    } else if let Some(cnt) = &proto.contact_message {
+        payload["type"] = serde_json::json!("contact");
+        payload["displayName"] = serde_json::json!(cnt.display_name);
+        payload["vcard"] = serde_json::json!(cnt.vcard);
+    } else if let Some(poll) = &proto.poll_creation_message {
+        payload["type"] = serde_json::json!("poll");
+        payload["name"] = serde_json::json!(poll.name);
+        let opts: Vec<String> = poll.options.iter().map(|o| o.option_name.clone()).collect();
+        payload["options"] = serde_json::json!(opts);
+    } else if let Some(react) = &proto.reaction_message {
+        payload["event"] = serde_json::json!("messages.reaction");
+        payload["emoji"] = serde_json::json!(react.text);
+        if let Some(k) = &react.key {
+            payload["targetId"] = serde_json::json!(k.id);
+        }
+    } else if let Some(resp) = &proto.interactive_response_message {
+        payload["type"] = serde_json::json!("button_reply");
+        if let Some(nf) = &resp.native_flow_response_message {
+            payload["buttonName"] = serde_json::json!(nf.name);
+            payload["paramsJson"] = serde_json::json!(nf.params_json);
+        }
+    } else if let Some(prot) = &proto.protocol_message {
+        if prot.r#type == 0 {
+            payload["event"] = serde_json::json!("messages.delete");
+            if let Some(k) = &prot.key {
+                payload["deletedId"] = serde_json::json!(k.id);
+            }
+        } else if prot.r#type == 14 {
+            payload["event"] = serde_json::json!("messages.update");
+            if let Some(k) = &prot.key {
+                payload["editedId"] = serde_json::json!(k.id);
+            }
+            if let Some(ed) = &prot.edited_message {
+                payload["newText"] = serde_json::json!(ed.conversation);
+            }
+        }
+    }
+
+    payload
 }
 
 #[napi]
@@ -64,6 +176,8 @@ impl BrooklynClient {
             creds: Arc::new(Mutex::new(creds)),
             signal: Arc::new(Mutex::new(signal)),
             cdn: Arc::new(MediaCdnClient::new()),
+            device_cache: Arc::new(DeviceCache::new()),
+            group_cache: Arc::new(GroupCache::new()),
         })
     }
 
@@ -78,7 +192,16 @@ impl BrooklynClient {
         let creds_snapshot = self.creds.lock().await.clone();
         let is_registered = creds_snapshot.me_jid.is_some();
 
+        let username = creds_snapshot
+            .me_jid
+            .as_ref()
+            .and_then(|j| j.split('@').next())
+            .and_then(|u| u.split(':').next())
+            .and_then(|n| n.parse::<u64>().ok())
+            .unwrap_or(0);
+
         let payload = wa_proto::ClientPayload {
+            username,
             passive: is_registered,
             push_name: self.session_name.clone(),
             connect_type: 1,
@@ -109,6 +232,8 @@ impl BrooklynClient {
         let store_clone = self.store.clone();
         let creds_arc = self.creds.clone();
         let signal_arc = self.signal.clone();
+        let device_cache_clone = self.device_cache.clone();
+        let group_cache_clone = self.group_cache.clone();
         let transport_slot = self.supervisor.active_transport.clone();
         let tsfn_node = tsfn.clone();
 
@@ -136,6 +261,8 @@ impl BrooklynClient {
                 let creds_inner = creds_arc.clone();
                 let signal_inner = signal_arc.clone();
                 let iq_inner = iq_clone.clone();
+                let dev_cache_inner = device_cache_clone.clone();
+                let grp_cache_inner = group_cache_clone.clone();
                 let tsfn_inner = tsfn_node.clone();
 
                 tokio::spawn(async move {
@@ -171,6 +298,80 @@ impl BrooklynClient {
                         }
                     }
 
+                    if node.tag == "notification" {
+                        let n_type = node.attrs.get("type").cloned().unwrap_or_default();
+                        let from = node.attrs.get("from").cloned().unwrap_or_default();
+
+                        if n_type == "encrypt" {
+                            let guard = transport_slot_inner.lock().await;
+                            if let Some(nt) = guard.as_ref() {
+                                let mut sig = signal_inner.lock().await;
+                                let _ = replenish_pre_keys_if_needed(
+                                    &iq_inner,
+                                    nt,
+                                    &mut sig,
+                                    &store_inner,
+                                    true,
+                                )
+                                .await;
+                            }
+                        } else if n_type == "devices" {
+                            dev_cache_inner.invalidate(&from);
+                        } else if n_type == "w:gp2" {
+                            grp_cache_inner.invalidate(&from);
+                            tsfn_inner.call(
+                                Ok(serde_json::json!({
+                                    "event": "groups.update",
+                                    "id": from,
+                                    "attrs": node.attrs
+                                })
+                                .to_string()),
+                                ThreadsafeFunctionCallMode::NonBlocking,
+                            );
+                        }
+                        return;
+                    }
+
+                    if node.tag == "receipt" {
+                        let mut sig = signal_inner.lock().await;
+                        if let Some((from, msg_id, count)) =
+                            handle_retry_receipt(&mut sig, &store_inner, &node)
+                        {
+                            tsfn_inner.call(
+                                Ok(serde_json::json!({
+                                    "event": "messages.retry",
+                                    "from": from,
+                                    "id": msg_id,
+                                    "count": count
+                                })
+                                .to_string()),
+                                ThreadsafeFunctionCallMode::NonBlocking,
+                            );
+                        } else {
+                            tsfn_inner.call(
+                                Ok(serde_json::json!({
+                                    "event": "message-receipt.update",
+                                    "attrs": node.attrs
+                                })
+                                .to_string()),
+                                ThreadsafeFunctionCallMode::NonBlocking,
+                            );
+                        }
+                        return;
+                    }
+
+                    if node.tag == "presence" || node.tag == "chatstate" {
+                        tsfn_inner.call(
+                            Ok(serde_json::json!({
+                                "event": "presence.update",
+                                "attrs": node.attrs
+                            })
+                            .to_string()),
+                            ThreadsafeFunctionCallMode::NonBlocking,
+                        );
+                        return;
+                    }
+
                     if node.tag == "message" {
                         let from = node.attrs.get("from").cloned().unwrap_or_default();
                         let msg_id = node.attrs.get("id").cloned().unwrap_or_default();
@@ -204,11 +405,19 @@ impl BrooklynClient {
                                         let dec_res = if enc_type == "skmsg" {
                                             sig.decrypt_group_message(&from, &sender, cipher)
                                         } else {
-                                            let r = sig.decrypt_from_jid(&sender, &enc_type, cipher);
-                                            if let Some(sess) = sig.sessions.get(&sender) {
-                                                let _ = store_inner.save_session(&sender, sess);
+                                            match sig.decrypt_from_jid(&sender, &enc_type, cipher) {
+                                                Ok((plain, consumed_opk)) => {
+                                                    if let Some(opk_id) = consumed_opk {
+                                                        let _ = store_inner.delete_pre_key(opk_id);
+                                                    }
+                                                    if let Some(sess) = sig.sessions.get(&sender) {
+                                                        let _ =
+                                                            store_inner.save_session(&sender, sess);
+                                                    }
+                                                    Ok(plain)
+                                                }
+                                                Err(e) => Err(e),
                                             }
-                                            r
                                         };
 
                                         if let Ok(plain) = dec_res {
@@ -222,27 +431,23 @@ impl BrooklynClient {
                                                         &sk_dist
                                                             .axolotl_sender_key_distribution_message,
                                                     );
+                                                    let sk_key =
+                                                        format!("{}::{}", sk_dist.group_id, sender);
+                                                    if let Some(rec) = sig.sender_keys.get(&sk_key)
+                                                    {
+                                                        let _ = store_inner
+                                                            .save_sender_key(&sk_key, rec);
+                                                    }
                                                 }
 
-                                                let text = if !proto.conversation.is_empty() {
-                                                    proto.conversation.clone()
-                                                } else if let Some(ext) =
-                                                    &proto.extended_text_message
-                                                {
-                                                    ext.text.clone()
-                                                } else {
-                                                    String::new()
-                                                };
-
+                                                let json_ev = serialize_parsed_message(
+                                                    &from,
+                                                    participant.as_deref(),
+                                                    &msg_id,
+                                                    &proto,
+                                                );
                                                 tsfn_inner.call(
-                                                    Ok(serde_json::json!({
-                                                        "event": "messages.upsert",
-                                                        "from": from,
-                                                        "participant": participant,
-                                                        "id": msg_id,
-                                                        "text": text
-                                                    })
-                                                    .to_string()),
+                                                    Ok(json_ev.to_string()),
                                                     ThreadsafeFunctionCallMode::NonBlocking,
                                                 );
                                             }
@@ -251,15 +456,6 @@ impl BrooklynClient {
                                 }
                             }
                         }
-                    } else {
-                        tsfn_inner.call(
-                            Ok(serde_json::json!({
-                                "event": node.tag,
-                                "attrs": node.attrs
-                            })
-                            .to_string()),
-                            ThreadsafeFunctionCallMode::NonBlocking,
-                        );
                     }
                 });
             },
@@ -268,18 +464,27 @@ impl BrooklynClient {
         let transport_status = self.supervisor.active_transport.clone();
         let iq_status = self.iq.clone();
         let signal_status = self.signal.clone();
+        let store_status = self.store.clone();
 
         tokio::spawn(async move {
             while let Some(st) = status_rx.recv().await {
                 if st == "open" && is_registered {
                     let guard = transport_status.lock().await;
                     if let Some(nt) = guard.as_ref() {
-                        let sig = signal_status.lock().await;
-                        let _ = upload_pre_keys(&iq_status, nt, &sig).await;
+                        let mut sig = signal_status.lock().await;
+                        let _ = replenish_pre_keys_if_needed(
+                            &iq_status,
+                            nt,
+                            &mut sig,
+                            &store_status,
+                            false,
+                        )
+                        .await;
                     }
                 }
                 tsfn.call(
-                    Ok(serde_json::json!({"event": "connection.update", "status": st}).to_string()),
+                    Ok(serde_json::json!({"event": "connection.update", "connection": st})
+                        .to_string()),
                     ThreadsafeFunctionCallMode::NonBlocking,
                 );
             }
@@ -327,6 +532,7 @@ impl BrooklynClient {
         mentions: Option<Vec<String>>,
         is_forwarded: Option<bool>,
         expiration: Option<u32>,
+        status_jid_list: Option<Vec<String>>,
     ) -> Result<String> {
         let nt = self.with_transport().await?;
         let me = self.my_jid().await?;
@@ -361,11 +567,14 @@ impl BrooklynClient {
             &nt,
             &mut sig,
             &self.store,
+            &self.device_cache,
+            &self.group_cache,
             &me,
             &jid,
             &proto,
             None,
             vec![],
+            status_jid_list,
         )
         .await
         .map_err(Error::from_reason)
@@ -382,6 +591,7 @@ impl BrooklynClient {
         file_name: Option<String>,
         ptt: Option<bool>,
         view_once: Option<bool>,
+        status_jid_list: Option<Vec<String>>,
     ) -> Result<String> {
         let nt = self.with_transport().await?;
         let me = self.my_jid().await?;
@@ -389,7 +599,10 @@ impl BrooklynClient {
 
         let (mtype, attr) = match media_kind.as_str() {
             "video" => (MediaType::Video, "video"),
-            "audio" => (MediaType::Audio, if ptt.unwrap_or(false) { "ptt" } else { "audio" }),
+            "audio" => (
+                MediaType::Audio,
+                if ptt.unwrap_or(false) { "ptt" } else { "audio" },
+            ),
             "document" => (MediaType::Document, "document"),
             "sticker" => (MediaType::Sticker, "sticker"),
             _ => (MediaType::Image, "image"),
@@ -491,11 +704,14 @@ impl BrooklynClient {
             &nt,
             &mut sig,
             &self.store,
+            &self.device_cache,
+            &self.group_cache,
             &me,
             &jid,
             &final_proto,
             Some(attr),
             vec![],
+            status_jid_list,
         )
         .await
         .map_err(Error::from_reason)
@@ -508,7 +724,6 @@ impl BrooklynClient {
         media_key_b64: String,
         media_kind: String,
     ) -> Result<Buffer> {
-        use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
         let key_vec = BASE64
             .decode(media_key_b64)
             .map_err(|e| Error::from_reason(e.to_string()))?;
@@ -517,6 +732,13 @@ impl BrooklynClient {
         }
         let mut key = [0u8; 32];
         key.copy_from_slice(&key_vec);
+
+        if media_kind == "history" {
+            let raw = download_and_decompress_history(&self.cdn, &url, &key)
+                .await
+                .map_err(Error::from_reason)?;
+            return Ok(Buffer::from(raw));
+        }
 
         let mtype = match media_kind.as_str() {
             "video" => MediaType::Video,
@@ -563,11 +785,14 @@ impl BrooklynClient {
             &nt,
             &mut sig,
             &self.store,
+            &self.device_cache,
+            &self.group_cache,
             &me,
             &jid,
             &proto,
             None,
             vec![],
+            None,
         )
         .await
         .map_err(Error::from_reason)
@@ -598,11 +823,14 @@ impl BrooklynClient {
             &nt,
             &mut sig,
             &self.store,
+            &self.device_cache,
+            &self.group_cache,
             &me,
             &jid,
             &proto,
             None,
             vec![],
+            None,
         )
         .await
         .map_err(Error::from_reason)
@@ -640,11 +868,14 @@ impl BrooklynClient {
             &nt,
             &mut sig,
             &self.store,
+            &self.device_cache,
+            &self.group_cache,
             &me,
             &jid,
             &proto,
             None,
             vec![],
+            None,
         )
         .await
         .map_err(Error::from_reason)
@@ -682,11 +913,14 @@ impl BrooklynClient {
             &nt,
             &mut sig,
             &self.store,
+            &self.device_cache,
+            &self.group_cache,
             &me,
             &jid,
             &proto,
             None,
             vec![],
+            None,
         )
         .await
         .map_err(Error::from_reason)
@@ -727,11 +961,14 @@ impl BrooklynClient {
             &nt,
             &mut sig,
             &self.store,
+            &self.device_cache,
+            &self.group_cache,
             &me,
             &jid,
             &proto,
             None,
             vec![],
+            None,
         )
         .await
         .map_err(Error::from_reason)
@@ -768,11 +1005,14 @@ impl BrooklynClient {
             &nt,
             &mut sig,
             &self.store,
+            &self.device_cache,
+            &self.group_cache,
             &me,
             &jid,
             &proto,
             None,
             vec![],
+            None,
         )
         .await
         .map_err(Error::from_reason)
@@ -828,11 +1068,14 @@ impl BrooklynClient {
             &nt,
             &mut sig,
             &self.store,
+            &self.device_cache,
+            &self.group_cache,
             &me,
             &jid,
             &proto_msg,
             None,
             extra_nodes,
+            None,
         )
         .await
         .map_err(Error::from_reason)
@@ -863,12 +1106,37 @@ impl BrooklynClient {
     }
 
     #[napi]
+    pub async fn fetch_blocklist(&self) -> Result<Vec<String>> {
+        let nt = self.with_transport().await?;
+        fetch_blocklist(&self.iq, &nt)
+            .await
+            .map_err(Error::from_reason)
+    }
+
+    #[napi]
     pub async fn on_whatsapp(&self, phone_number: String) -> Result<String> {
         let nt = self.with_transport().await?;
         let res = check_number_exists(&self.iq, &nt, &phone_number)
             .await
             .map_err(Error::from_reason)?;
         Ok(serde_json::json!({"tag": res.tag, "attrs": res.attrs}).to_string())
+    }
+
+    #[napi]
+    pub async fn get_profile_picture(&self, jid: String, high_res: Option<bool>) -> Result<String> {
+        let nt = self.with_transport().await?;
+        get_profile_picture(&self.iq, &nt, &jid, high_res.unwrap_or(true))
+            .await
+            .map_err(Error::from_reason)
+    }
+
+    #[napi]
+    pub async fn update_profile_status(&self, status_text: String) -> Result<bool> {
+        let nt = self.with_transport().await?;
+        update_profile_status(&self.iq, &nt, &status_text)
+            .await
+            .map_err(Error::from_reason)?;
+        Ok(true)
     }
 
     #[napi]
@@ -925,16 +1193,36 @@ impl BrooklynClient {
     }
 
     #[napi]
+    pub async fn group_metadata(&self, group_jid: String) -> Result<String> {
+        let nt = self.with_transport().await?;
+        let meta = self
+            .group_cache
+            .get_metadata(&self.iq, &nt, &group_jid, true)
+            .await
+            .map_err(Error::from_reason)?;
+        serde_json::to_string(&meta).map_err(|e| Error::from_reason(e.to_string()))
+    }
+
+    #[napi]
+    pub async fn group_fetch_all_participating(&self) -> Result<String> {
+        let nt = self.with_transport().await?;
+        let list = group_fetch_all_participating(&self.iq, &nt)
+            .await
+            .map_err(Error::from_reason)?;
+        serde_json::to_string(&list).map_err(|e| Error::from_reason(e.to_string()))
+    }
+
+    #[napi]
     pub async fn group_create(
         &self,
         subject: String,
         participants: Vec<String>,
     ) -> Result<String> {
         let nt = self.with_transport().await?;
-        let res = group_create(&self.iq, &nt, &subject, participants)
+        let meta = group_create(&self.iq, &nt, &subject, participants)
             .await
             .map_err(Error::from_reason)?;
-        Ok(serde_json::json!({"tag": res.tag, "attrs": res.attrs}).to_string())
+        serde_json::to_string(&meta).map_err(|e| Error::from_reason(e.to_string()))
     }
 
     #[napi]
@@ -948,16 +1236,68 @@ impl BrooklynClient {
         group_participants_update(&self.iq, &nt, &group_jid, participants, &action)
             .await
             .map_err(Error::from_reason)?;
+        self.group_cache.invalidate(&group_jid);
         Ok(true)
     }
 
     #[napi]
-    pub async fn group_invite_code(&self, group_jid: String) -> Result<String> {
+    pub async fn group_update_subject(&self, group_jid: String, subject: String) -> Result<bool> {
         let nt = self.with_transport().await?;
-        let res = group_invite_code(&self.iq, &nt, &group_jid)
+        group_update_subject(&self.iq, &nt, &group_jid, &subject)
             .await
             .map_err(Error::from_reason)?;
-        Ok(serde_json::json!({"tag": res.tag, "attrs": res.attrs}).to_string())
+        self.group_cache.invalidate(&group_jid);
+        Ok(true)
+    }
+
+    #[napi]
+    pub async fn group_update_description(
+        &self,
+        group_jid: String,
+        description: String,
+    ) -> Result<bool> {
+        let nt = self.with_transport().await?;
+        group_update_description(&self.iq, &nt, &group_jid, &description)
+            .await
+            .map_err(Error::from_reason)?;
+        self.group_cache.invalidate(&group_jid);
+        Ok(true)
+    }
+
+    #[napi]
+    pub async fn group_setting_update(&self, group_jid: String, setting: String) -> Result<bool> {
+        let nt = self.with_transport().await?;
+        group_setting_update(&self.iq, &nt, &group_jid, &setting)
+            .await
+            .map_err(Error::from_reason)?;
+        self.group_cache.invalidate(&group_jid);
+        Ok(true)
+    }
+
+    #[napi]
+    pub async fn group_leave(&self, group_jid: String) -> Result<bool> {
+        let nt = self.with_transport().await?;
+        group_leave(&self.iq, &nt, &group_jid)
+            .await
+            .map_err(Error::from_reason)?;
+        self.group_cache.invalidate(&group_jid);
+        Ok(true)
+    }
+
+    #[napi]
+    pub async fn group_invite_code(&self, group_jid: String, revoke: Option<bool>) -> Result<String> {
+        let nt = self.with_transport().await?;
+        group_invite_code(&self.iq, &nt, &group_jid, revoke.unwrap_or(false))
+            .await
+            .map_err(Error::from_reason)
+    }
+
+    #[napi]
+    pub async fn group_accept_invite(&self, code: String) -> Result<String> {
+        let nt = self.with_transport().await?;
+        group_accept_invite(&self.iq, &nt, &code)
+            .await
+            .map_err(Error::from_reason)
     }
 
     #[napi]
