@@ -1,0 +1,11 @@
+[target.aarch64-unknown-linux-gnu]
+passthrough = ["PROTOC", "PROTOC_INCLUDE"]
+
+[target.aarch64-unknown-linux-gnu.env]
+passthrough = ["PROTOC=/usr/bin/protoc", "PROTOC_INCLUDE=/usr/include"]
+
+[target.x86_64-unknown-linux-musl]
+passthrough = ["PROTOC", "PROTOC_INCLUDE"]
+
+[target.x86_64-unknown-linux-musl.env]
+passthrough = ["PROTOC=/usr/bin/protoc", "PROTOC_INCLUDE=/usr/include"]
