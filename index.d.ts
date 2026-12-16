@@ -1,9 +1,19 @@
+export interface BrooklynConfig {
+  sessionName: string;
+  pushName?: string;
+  proxyUrl?: string;
+  autoRejectCalls?: boolean;
+  browser?: Array<string>;
+  version?: Array<number>;
+  syncFullHistory?: boolean;
+  markOnlineOnConnect?: boolean;
+  defaultQueryTimeoutMs?: number;
+  countryCode?: string;
+  language?: string;
+}
+
 export class BrooklynClient {
-  constructor(
-    sessionName: string,
-    proxyUrl?: string | null,
-    autoRejectCalls?: boolean | null
-  );
+  constructor(config: BrooklynConfig);
   connect(callback: (err: Error | null, event: string) => void): Promise<void>;
   setAutoRejectCalls(enabled: boolean): void;
   syncAppState(collection: string): Promise<string>;
@@ -93,8 +103,8 @@ export class BrooklynClient {
   updateProfilePicture(imageData: Buffer, targetJid?: string | null): Promise<string>;
   removeProfilePicture(targetJid?: string | null): Promise<boolean>;
   updateProfileStatus(statusText: string): Promise<boolean>;
-  newsletterFollow(newsletterJid: string): Promise<boolean>;
-  newsletterUnfollow(newsletterJid: string): Promise<boolean>;
+  newsletterFollow(newsletterJid: string): Promise<bool>;
+  newsletterUnfollow(newsletterJid: string): Promise<bool>;
   newsletterSendText(newsletterJid: string, text: string): Promise<string>;
   newsletterReact(
     newsletterJid: string,
