@@ -5,7 +5,7 @@ use prost::Message;
 use sha2::Sha256;
 use std::collections::HashMap;
 
-use crate::crypto::signal::{PreKeyBundle, SessionRecord, SignalProtocolStore};
+use crate::crypto::signal::{KeyPair, PreKeyBundle, SessionRecord, SignalProtocolStore};
 use crate::socket::frame::{encode_node, BinaryNode, NodeContent};
 use crate::socket::iq::IqManager;
 use crate::socket::noise::{wa_proto, NoiseTransport};
@@ -33,7 +33,7 @@ pub async fn handle_pair_device_sign(
     let pair_sign = children
         .iter()
         .find(|n| n.tag == "pair-device-sign")
-        .ok_or("Falta tag pair-device-sign")?;
+        .ok_or("Falta pair-device-sign")?;
 
     let sign_children = match &pair_sign.content {
         Some(NodeContent::Children(c)) => c,
@@ -219,24 +219,68 @@ pub async fn upload_pre_keys(
     Ok(())
 }
 
-pub async fn fetch_and_init_session(
+pub async fn replenish_pre_keys_if_needed(
     iq: &IqManager,
     transport: &NoiseTransport,
     signal: &mut SignalProtocolStore,
     store: &SessionStore,
-    target_jid: &str,
+    force: bool,
 ) -> Result<(), String> {
-    if signal.sessions.contains_key(target_jid) {
+    if !force && signal.one_time_pre_keys.len() >= 25 {
         return Ok(());
     }
+
+    let max_id = signal
+        .one_time_pre_keys
+        .keys()
+        .copied()
+        .max()
+        .unwrap_or(100);
+
+    for i in 1..=50u32 {
+        let new_id = max_id + i;
+        let kp = KeyPair::generate();
+        store.save_pre_key(new_id, &kp)?;
+        signal.one_time_pre_keys.insert(new_id, kp);
+    }
+
+    upload_pre_keys(iq, transport, signal).await
+}
+
+pub async fn fetch_and_init_sessions_batch(
+    iq: &IqManager,
+    transport: &NoiseTransport,
+    signal: &mut SignalProtocolStore,
+    store: &SessionStore,
+    target_jids: &[String],
+) -> Result<(), String> {
+    let missing: Vec<String> = target_jids
+        .iter()
+        .filter(|j| !signal.sessions.contains_key(*j))
+        .cloned()
+        .collect();
+
+    if missing.is_empty() {
+        return Ok(());
+    }
+
+    let user_nodes: Vec<BinaryNode> = missing
+        .iter()
+        .map(|jid| {
+            let mut u_attrs = HashMap::new();
+            u_attrs.insert("jid".into(), jid.clone());
+            BinaryNode {
+                tag: "user".into(),
+                attrs: u_attrs,
+                content: None,
+            }
+        })
+        .collect();
 
     let mut iq_attrs = HashMap::new();
     iq_attrs.insert("to".into(), "s.whatsapp.net".into());
     iq_attrs.insert("type".into(), "get".into());
     iq_attrs.insert("xmlns".into(), "encrypt".into());
-
-    let mut user_attrs = HashMap::new();
-    user_attrs.insert("jid".into(), target_jid.to_string());
 
     let node = BinaryNode {
         tag: "iq".into(),
@@ -244,11 +288,7 @@ pub async fn fetch_and_init_session(
         content: Some(NodeContent::Children(vec![BinaryNode {
             tag: "key".into(),
             attrs: HashMap::new(),
-            content: Some(NodeContent::Children(vec![BinaryNode {
-                tag: "user".into(),
-                attrs: user_attrs,
-                content: None,
-            }])),
+            content: Some(NodeContent::Children(user_nodes)),
         }])),
     };
 
@@ -259,88 +299,97 @@ pub async fn fetch_and_init_session(
     }
     .ok_or("Respuesta PreKey sin lista")?;
 
-    let user_node = match &list_node.content {
-        Some(NodeContent::Children(c)) => c.iter().find(|n| n.tag == "user"),
-        _ => None,
-    }
-    .ok_or("Usuario no encontrado en PreKeyBundle")?;
-
-    let user_children = match &user_node.content {
+    let users = match &list_node.content {
         Some(NodeContent::Children(c)) => c,
-        _ => return Err("PreKeyBundle vacío".into()),
+        _ => return Err("Lista de usuarios vacía".into()),
     };
 
-    let mut reg_id = 0u32;
-    let mut identity_key = [0u8; 32];
-    let mut spk_id = 0u32;
-    let mut spk_pub = [0u8; 32];
-    let mut opk_id = None;
-    let mut opk_pub = None;
-
-    for item in user_children {
-        match item.tag.as_str() {
-            "registration" => {
-                if let Some(NodeContent::Bytes(b)) = &item.content {
-                    if b.len() >= 4 {
-                        reg_id = Bytes::copy_from_slice(b).get_u32();
-                    }
-                }
-            }
-            "identity" => {
-                if let Some(NodeContent::Bytes(b)) = &item.content {
-                    identity_key = SessionRecord::strip_dj_prefix(b)?;
-                }
-            }
-            "skey" => {
-                if let Some(NodeContent::Children(sc)) = &item.content {
-                    for s in sc {
-                        if s.tag == "id" {
-                            if let Some(NodeContent::Bytes(b)) = &s.content {
-                                spk_id = read_be_u24(b);
-                            }
-                        } else if s.tag == "value" {
-                            if let Some(NodeContent::Bytes(b)) = &s.content {
-                                spk_pub = SessionRecord::strip_dj_prefix(b)?;
-                            }
-                        }
-                    }
-                }
-            }
-            "key" => {
-                if let Some(NodeContent::Children(kc)) = &item.content {
-                    for k in kc {
-                        if k.tag == "id" {
-                            if let Some(NodeContent::Bytes(b)) = &k.content {
-                                opk_id = Some(read_be_u24(b));
-                            }
-                        } else if k.tag == "value" {
-                            if let Some(NodeContent::Bytes(b)) = &k.content {
-                                opk_pub = Some(SessionRecord::strip_dj_prefix(b)?);
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {}
+    for user_node in users {
+        if user_node.tag != "user" {
+            continue;
         }
+        let jid = match user_node.attrs.get("jid") {
+            Some(j) => j.clone(),
+            None => continue,
+        };
+        let user_children = match &user_node.content {
+            Some(NodeContent::Children(c)) => c,
+            _ => continue,
+        };
+
+        let mut reg_id = 0u32;
+        let mut identity_key = [0u8; 32];
+        let mut spk_id = 0u32;
+        let mut spk_pub = [0u8; 32];
+        let mut opk_id = None;
+        let mut opk_pub = None;
+
+        for item in user_children {
+            match item.tag.as_str() {
+                "registration" => {
+                    if let Some(NodeContent::Bytes(b)) = &item.content {
+                        if b.len() >= 4 {
+                            reg_id = Bytes::copy_from_slice(b).get_u32();
+                        }
+                    }
+                }
+                "identity" => {
+                    if let Some(NodeContent::Bytes(b)) = &item.content {
+                        identity_key = SessionRecord::strip_dj_prefix(b)?;
+                    }
+                }
+                "skey" => {
+                    if let Some(NodeContent::Children(sc)) = &item.content {
+                        for s in sc {
+                            if s.tag == "id" {
+                                if let Some(NodeContent::Bytes(b)) = &s.content {
+                                    spk_id = read_be_u24(b);
+                                }
+                            } else if s.tag == "value" {
+                                if let Some(NodeContent::Bytes(b)) = &s.content {
+                                    spk_pub = SessionRecord::strip_dj_prefix(b)?;
+                                }
+                            }
+                        }
+                    }
+                }
+                "key" => {
+                    if let Some(NodeContent::Children(kc)) = &item.content {
+                        for k in kc {
+                            if k.tag == "id" {
+                                if let Some(NodeContent::Bytes(b)) = &k.content {
+                                    opk_id = Some(read_be_u24(b));
+                                }
+                            } else if k.tag == "value" {
+                                if let Some(NodeContent::Bytes(b)) = &k.content {
+                                    opk_pub = Some(SessionRecord::strip_dj_prefix(b)?);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let bundle = PreKeyBundle {
+            registration_id: reg_id,
+            pre_key_id: opk_id,
+            pre_key_public: opk_pub,
+            signed_pre_key_id: spk_id,
+            signed_pre_key_public: spk_pub,
+            identity_key,
+        };
+
+        let session = SessionRecord::init_outbound(
+            signal.identity.clone(),
+            signal.registration_id,
+            &bundle,
+        );
+        store.save_session(&jid, &session)?;
+        signal.sessions.insert(jid, session);
     }
 
-    let bundle = PreKeyBundle {
-        registration_id: reg_id,
-        pre_key_id: opk_id,
-        pre_key_public: opk_pub,
-        signed_pre_key_id: spk_id,
-        signed_pre_key_public: spk_pub,
-        identity_key,
-    };
-
-    let session = SessionRecord::init_outbound(
-        signal.identity.clone(),
-        signal.registration_id,
-        &bundle,
-    );
-    store.save_session(target_jid, &session)?;
-    signal.sessions.insert(target_jid.to_string(), session);
     Ok(())
 }
 
