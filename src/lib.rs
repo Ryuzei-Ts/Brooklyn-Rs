@@ -349,16 +349,6 @@ impl BrooklynClient {
                         return;
                     }
 
-                    if let Some(qr_ref) = extract_qr_ref(&node) {
-                        let qr_data = encode_qr_payload(&qr_ref, &creds_snapshot);
-                        tsfn_node.call(
-                            Ok(serde_json::json!({"event": "connection.update", "qr": qr_data})
-                                .to_string()),
-                            ThreadsafeFunctionCallMode::NonBlocking,
-                        );
-                        return;
-                    }
-
                     let transport_slot_inner = transport_slot.clone();
                     let store_inner = store_clone.clone();
                     let creds_inner = creds_inner_arc.clone();
@@ -370,6 +360,43 @@ impl BrooklynClient {
                     let retry_inner = retry_cache_clone.clone();
                     let reject_flag = reject_calls_flag.clone();
                     let tsfn_inner = tsfn_node.clone();
+
+                    if let Some(qr_ref) = extract_qr_ref(&node) {
+                        let req_id = node.attrs.get("id").cloned().unwrap_or_default();
+                        let req_from = node
+                            .attrs
+                            .get("from")
+                            .cloned()
+                            .unwrap_or_else(|| "s.whatsapp.net".into());
+                        let qr_data = encode_qr_payload(&qr_ref, &creds_snapshot);
+
+                        tokio::spawn(async move {
+                            if !req_id.is_empty() {
+                                let guard = transport_slot_inner.lock().await;
+                                if let Some(nt) = guard.as_ref() {
+                                    let mut ack_attrs = HashMap::new();
+                                    ack_attrs.insert("to".into(), req_from);
+                                    ack_attrs.insert("id".into(), req_id);
+                                    ack_attrs.insert("type".into(), "result".into());
+                                    let ack_node = BinaryNode {
+                                        tag: "iq".into(),
+                                        attrs: ack_attrs,
+                                        content: None,
+                                    };
+                                    let mut buf = BytesMut::with_capacity(64);
+                                    encode_node(&ack_node, &mut buf);
+                                    let _ = nt.send_encrypted(&buf).await;
+                                }
+                            }
+
+                            tsfn_inner.call(
+                                Ok(serde_json::json!({"event": "connection.update", "qr": qr_data})
+                                    .to_string()),
+                                ThreadsafeFunctionCallMode::NonBlocking,
+                            );
+                        });
+                        return;
+                    }
 
                     tokio::spawn(async move {
                         if node.tag == "call" {
