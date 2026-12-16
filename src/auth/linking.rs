@@ -115,7 +115,10 @@ pub async fn handle_pair_device_sign(
 
     let mut buf = BytesMut::new();
     encode_node(&res_node, &mut buf);
-    transport.send_encrypted(&buf).await?;
+    transport
+        .send_encrypted(&buf)
+        .await
+        .map_err(|e| e.to_string())?;
 
     Ok(device_jid)
 }
