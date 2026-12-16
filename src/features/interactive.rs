@@ -67,11 +67,13 @@ pub fn build_native_buttons_message(
     }
 
     let interactive = wa_proto::InteractiveMessage {
-        header: Some(wa_proto::interactive_message::Header {
+        header: Some(Box::new(wa_proto::interactive_message::Header {
             title: title.to_string(),
             subtitle: String::new(),
             has_media_attachment: false,
-        }),
+            image_message: None,
+            ..Default::default()
+        })),
         body: Some(wa_proto::interactive_message::Body {
             text: body.to_string(),
         }),
@@ -83,18 +85,21 @@ pub fn build_native_buttons_message(
             message_params_json: String::new(),
             message_version: 1,
         }),
+        carousel_message: None,
         context_info: None,
+        ..Default::default()
     };
 
     let inner = wa_proto::Message {
-        interactive_message: Some(interactive),
+        interactive_message: Some(Box::new(interactive)),
         ..Default::default()
     };
 
     let wrapped = wa_proto::Message {
-        view_once_message: Some(wa_proto::FutureProofMessage {
-            message: Some(inner),
-        }),
+        view_once_message: Some(Box::new(wa_proto::FutureProofMessage {
+            message: Some(Box::new(inner)),
+            ..Default::default()
+        })),
         ..Default::default()
     };
 
