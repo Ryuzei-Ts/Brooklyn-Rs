@@ -54,7 +54,6 @@ export interface WASocketConfig {
 }
 
 function parseVersionFromHtml(html: string): WAVersion | null {
-  // Busca "2.3000.1059304430-alpha" o "2.3000.1059304430" en el HTML
   const m = html.match(/(\d+)\.(\d+)\.(\d+)(?:-alpha)?/);
   if (!m) return null;
   const a = Number(m[1]);
@@ -64,22 +63,30 @@ function parseVersionFromHtml(html: string): WAVersion | null {
   return [a, b, c];
 }
 
-function httpGet(url: string): Promise<string> {
+function httpGet(url: string, timeoutMs = 5000): Promise<string> {
   return new Promise((resolve, reject) => {
-    https
-      .get(url, { headers: { 'User-Agent': 'brooklyn-rs-version-fetcher' } }, (res) => {
+    const req = https.get(
+      url,
+      { headers: { 'User-Agent': 'brooklyn-rs-version-fetcher' } },
+      (res) => {
         if (res.statusCode === 301 || res.statusCode === 302) {
-          return httpGet(res.headers.location!).then(resolve).catch(reject);
+          res.resume();
+          return httpGet(res.headers.location!, timeoutMs).then(resolve).catch(reject);
         }
         if (res.statusCode !== 200) {
+          res.resume();
           return reject(new Error(`HTTP ${res.statusCode}`));
         }
         let data = '';
         res.setEncoding('utf8');
         res.on('data', (chunk) => (data += chunk));
         res.on('end', () => resolve(data));
-      })
-      .on('error', reject);
+      }
+    );
+    req.on('error', reject);
+    req.setTimeout(timeoutMs, () => {
+      req.destroy(new Error('timeout'));
+    });
   });
 }
 
@@ -88,9 +95,7 @@ export async function fetchLatestWaVersion(
 ): Promise<WAVersion> {
   try {
     const html = await httpGet(WPPCONNECT_VERSIONS_URL);
-    const parsed = parseVersionFromHtml(html);
-    if (parsed) return parsed;
-    return fallback;
+    return parseVersionFromHtml(html) ?? fallback;
   } catch {
     return fallback;
   }
