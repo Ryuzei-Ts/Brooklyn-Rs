@@ -22,6 +22,32 @@ const WHISPER_INFO: &[u8] = b"WhisperText";
 const RATCHET_INFO: &[u8] = b"WhisperRatchet";
 const GROUP_INFO: &[u8] = b"WhisperGroup";
 
+fn aes256_cbc_encrypt_pkcs7(key: &[u8], iv: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    let cipher = Aes256CbcEnc::new_from_slices(key, iv).map_err(|_| "IV inválido")?;
+    let padded_len = ((plaintext.len() / 16) + 1) * 16;
+    let mut out = vec![0u8; padded_len];
+    let ct = cipher
+        .encrypt_padded_b2b_mut::<Pkcs7>(plaintext, &mut out)
+        .map_err(|_| "Error cifrando AES-CBC")?;
+    let len = ct.len();
+    out.truncate(len);
+    Ok(out)
+}
+
+fn aes256_cbc_decrypt_pkcs7(
+    key: &[u8],
+    iv: &[u8],
+    ciphertext: &[u8],
+    err_msg: &str,
+) -> Result<Vec<u8>, String> {
+    let cipher = Aes256CbcDec::new_from_slices(key, iv).map_err(|_| "IV inválido")?;
+    let mut buf = ciphertext.to_vec();
+    let pt = cipher
+        .decrypt_padded_mut::<Pkcs7>(&mut buf)
+        .map_err(|_| err_msg.to_string())?;
+    Ok(pt.to_vec())
+}
+
 #[derive(Clone, PartialEq, Message)]
 pub struct SignalMessageProto {
     #[prost(bytes = "vec", tag = "1")]
@@ -406,8 +432,7 @@ impl SessionRecord {
         mac_key.copy_from_slice(&msg_keys[32..64]);
         let iv = &msg_keys[64..80];
 
-        let cipher = Aes256CbcEnc::new_from_slices(cipher_key, iv).map_err(|_| "IV inválido")?;
-        let ciphertext = cipher.encrypt_padded_vec_mut::<Pkcs7>(plaintext);
+        let ciphertext = aes256_cbc_encrypt_pkcs7(cipher_key, iv, plaintext)?;
 
         let mut ratchet_with_prefix = Vec::with_capacity(33);
         ratchet_with_prefix.push(0x05);
@@ -540,10 +565,7 @@ impl SessionRecord {
 
         self.pending_pre_key = None;
 
-        let cipher = Aes256CbcDec::new_from_slices(cipher_key, iv).map_err(|_| "IV inválido")?;
-        cipher
-            .decrypt_padded_vec_mut::<Pkcs7>(&proto.ciphertext)
-            .map_err(|_| "Error AES-CBC".into())
+        aes256_cbc_decrypt_pkcs7(cipher_key, iv, &proto.ciphertext, "Error AES-CBC")
     }
 
     pub fn strip_dj_prefix(key: &[u8]) -> Result<[u8; 32], String> {
@@ -634,8 +656,7 @@ impl SenderKeyRecord {
         let iv = &derived[0..16];
         let cipher_key = &derived[16..48];
 
-        let cipher = Aes256CbcEnc::new_from_slices(cipher_key, iv).map_err(|_| "IV inválido")?;
-        let ciphertext = cipher.encrypt_padded_vec_mut::<Pkcs7>(plaintext);
+        let ciphertext = aes256_cbc_encrypt_pkcs7(cipher_key, iv, plaintext)?;
 
         let proto = SenderKeyMessageProto {
             id: self.key_id,
@@ -697,10 +718,7 @@ impl SenderKeyRecord {
         let iv = &derived[0..16];
         let cipher_key = &derived[16..48];
 
-        let cipher = Aes256CbcDec::new_from_slices(cipher_key, iv).map_err(|_| "IV inválido")?;
-        cipher
-            .decrypt_padded_vec_mut::<Pkcs7>(&proto.ciphertext)
-            .map_err(|_| "Error descifrando grupo".into())
+        aes256_cbc_decrypt_pkcs7(cipher_key, iv, &proto.ciphertext, "Error descifrando grupo")
     }
 }
 
