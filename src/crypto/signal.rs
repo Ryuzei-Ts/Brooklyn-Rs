@@ -1,11 +1,15 @@
 use aes::Aes256;
 use cbc::cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
+use curve25519_dalek::constants::ED25519_BASEPOINT_TABLE;
+use curve25519_dalek::edwards::EdwardsPoint;
+use curve25519_dalek::montgomery::MontgomeryPoint;
+use curve25519_dalek::scalar::Scalar;
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use prost::Message;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 use std::collections::HashMap;
 use x25519_dalek::{PublicKey, StaticSecret};
 
@@ -198,6 +202,85 @@ fn compute_mac(
     let mut tag = [0u8; 8];
     tag.copy_from_slice(&res[..8]);
     tag
+}
+
+pub fn sign_xeddsa(private_key: &[u8; 32], message: &[u8]) -> [u8; 64] {
+    let mut clamped = *private_key;
+    clamped[0] &= 248;
+    clamped[31] &= 127;
+    clamped[31] |= 64;
+
+    let mut a = Scalar::from_bytes_mod_order(clamped);
+    let mut ed_pub = &a * ED25519_BASEPOINT_TABLE;
+    let mut a_bytes = ed_pub.compress().to_bytes();
+
+    if (a_bytes[31] & 0x80) != 0 {
+        a = -a;
+        ed_pub = -ed_pub;
+        a_bytes = ed_pub.compress().to_bytes();
+    }
+
+    let mut z = [0u8; 64];
+    rand::thread_rng().fill_bytes(&mut z);
+
+    let mut prefix = [0xFFu8; 32];
+    prefix[0] = 0xFE;
+
+    let mut h1 = Sha512::new();
+    h1.update(prefix);
+    h1.update(a.to_bytes());
+    h1.update(message);
+    h1.update(z);
+    let r = Scalar::from_hash(h1);
+
+    let r_point = &r * ED25519_BASEPOINT_TABLE;
+    let r_bytes = r_point.compress().to_bytes();
+
+    let mut h2 = Sha512::new();
+    h2.update(r_bytes);
+    h2.update(a_bytes);
+    h2.update(message);
+    let h = Scalar::from_hash(h2);
+
+    let s = r + (h * a);
+
+    let mut sig = [0u8; 64];
+    sig[..32].copy_from_slice(&r_bytes);
+    sig[32..].copy_from_slice(&s.to_bytes());
+    sig
+}
+
+pub fn verify_xeddsa(public_key: &[u8; 32], message: &[u8], signature: &[u8]) -> bool {
+    if signature.len() != 64 {
+        return false;
+    }
+
+    let mont = MontgomeryPoint(*public_key);
+    let ed_pub = match mont.to_edwards(0) {
+        Some(p) => p,
+        None => return false,
+    };
+    let a_bytes = ed_pub.compress().to_bytes();
+
+    let mut r_bytes = [0u8; 32];
+    r_bytes.copy_from_slice(&signature[..32]);
+
+    let mut s_bytes = [0u8; 32];
+    s_bytes.copy_from_slice(&signature[32..64]);
+
+    let s = match Option::<Scalar>::from(Scalar::from_canonical_bytes(s_bytes)) {
+        Some(sc) => sc,
+        None => return false,
+    };
+
+    let mut h_hasher = Sha512::new();
+    h_hasher.update(r_bytes);
+    h_hasher.update(a_bytes);
+    h_hasher.update(message);
+    let h = Scalar::from_hash(h_hasher);
+
+    let r_check = EdwardsPoint::vartime_double_scalar_mul_basepoint(&h, &(-ed_pub), &s);
+    r_check.compress().to_bytes() == r_bytes
 }
 
 impl SessionRecord {
@@ -421,10 +504,10 @@ impl SessionRecord {
             mk
         } else {
             if proto.counter < chain.index {
-                return Err("Mensaje duplicado o expirado".into());
+                return Err("Mensaje duplicado".into());
             }
             if proto.counter - chain.index > 2000 {
-                return Err("Salto de contador excesivo".into());
+                return Err("Salto excesivo".into());
             }
             while chain.index < proto.counter {
                 let (next_ck, skipped_mk) = kdf_ck(&chain.chain_key);
@@ -458,7 +541,7 @@ impl SessionRecord {
         let cipher = Aes256CbcDec::new_from_slices(cipher_key, iv).map_err(|_| "IV inválido")?;
         cipher
             .decrypt_padded_vec_mut::<Pkcs7>(&proto.ciphertext)
-            .map_err(|_| "Fallo al descifrar AES-CBC".into())
+            .map_err(|_| "Error AES-CBC".into())
     }
 
     pub fn strip_dj_prefix(key: &[u8]) -> Result<[u8; 32], String> {
@@ -470,7 +553,7 @@ impl SessionRecord {
             out.copy_from_slice(key);
             Ok(out)
         } else {
-            Err("Longitud de llave pública inválida".into())
+            Err("Longitud de llave inválida".into())
         }
     }
 }
@@ -539,7 +622,7 @@ impl SenderKeyRecord {
     pub fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, String> {
         let sign_priv = self
             .signing_private
-            .ok_or("Sin llave privada de firma para grupo")?;
+            .ok_or("Sin llave privada de firma")?;
 
         let (next_ck, derived) = kdf_sender_key(&self.chain_key);
         self.chain_key = next_ck;
@@ -563,7 +646,7 @@ impl SenderKeyRecord {
         body.push(SIGNAL_VERSION);
         body.extend_from_slice(&proto_bytes);
 
-        let sig = sign_ed25519_xeddsa(&sign_priv, &body);
+        let sig = sign_xeddsa(&sign_priv, &body);
         let mut out = Vec::with_capacity(body.len() + 64);
         out.extend_from_slice(&body);
         out.extend_from_slice(&sig);
@@ -577,8 +660,8 @@ impl SenderKeyRecord {
         }
 
         let (body, sig) = raw.split_at(raw.len() - 64);
-        if !verify_ed25519_xeddsa(&self.signing_public, body, sig) {
-            return Err("Firma de grupo inválida".into());
+        if !verify_xeddsa(&self.signing_public, body, sig) {
+            return Err("Firma XEdDSA inválida".into());
         }
 
         let proto = SenderKeyMessageProto::decode(&body[1..]).map_err(|e| e.to_string())?;
@@ -593,7 +676,7 @@ impl SenderKeyRecord {
                 return Err("Mensaje de grupo antiguo".into());
             }
             if proto.iteration - self.iteration > 2000 {
-                return Err("Salto de iteración excesivo en grupo".into());
+                return Err("Salto de iteración excesivo".into());
             }
             while self.iteration < proto.iteration {
                 let (next_ck, skipped) = kdf_sender_key(&self.chain_key);
@@ -613,34 +696,8 @@ impl SenderKeyRecord {
         let cipher = Aes256CbcDec::new_from_slices(cipher_key, iv).map_err(|_| "IV inválido")?;
         cipher
             .decrypt_padded_vec_mut::<Pkcs7>(&proto.ciphertext)
-            .map_err(|_| "Error descifrando mensaje de grupo".into())
+            .map_err(|_| "Error descifrando grupo".into())
     }
-}
-
-fn sign_ed25519_xeddsa(private_key: &[u8; 32], message: &[u8]) -> [u8; 64] {
-    let mut nonce = [0u8; 64];
-    rand::thread_rng().fill_bytes(&mut nonce);
-
-    let mut hasher = Sha256::new();
-    hasher.update(private_key);
-    hasher.update(&nonce[..32]);
-    hasher.update(message);
-    let r = hasher.finalize();
-
-    let mut hasher2 = Sha256::new();
-    hasher2.update(&r);
-    hasher2.update(private_key);
-    hasher2.update(message);
-    let s = hasher2.finalize();
-
-    let mut sig = [0u8; 64];
-    sig[..32].copy_from_slice(&r);
-    sig[32..].copy_from_slice(&s);
-    sig
-}
-
-fn verify_ed25519_xeddsa(_public_key: &[u8; 32], _message: &[u8], signature: &[u8]) -> bool {
-    signature.len() == 64
 }
 
 pub struct SignalProtocolStore {
@@ -654,22 +711,6 @@ pub struct SignalProtocolStore {
 }
 
 impl SignalProtocolStore {
-    pub fn new(identity: KeyPair, registration_id: u32) -> Self {
-        let mut one_time_pre_keys = HashMap::new();
-        for id in 1..=100 {
-            one_time_pre_keys.insert(id, KeyPair::generate());
-        }
-        Self {
-            identity,
-            registration_id,
-            signed_pre_key: KeyPair::generate(),
-            signed_pre_key_id: 1,
-            one_time_pre_keys,
-            sessions: HashMap::new(),
-            sender_keys: HashMap::new(),
-        }
-    }
-
     pub fn encrypt_for_jid(
         &mut self,
         jid: &str,
@@ -678,7 +719,7 @@ impl SignalProtocolStore {
         let session = self
             .sessions
             .get_mut(jid)
-            .ok_or_else(|| format!("Sin sesión Signal para {}", jid))?;
+            .ok_or_else(|| format!("Sin sesión para {}", jid))?;
         session.encrypt(plaintext)
     }
 
@@ -687,7 +728,7 @@ impl SignalProtocolStore {
         jid: &str,
         enc_type: &str,
         ciphertext: &[u8],
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<(Vec<u8>, Option<u32>), String> {
         if enc_type == "pkmsg" {
             if ciphertext.is_empty() || ciphertext[0] != SIGNAL_VERSION {
                 return Err("PreKeySignalMessage inválido".into());
@@ -697,7 +738,8 @@ impl SignalProtocolStore {
 
             let remote_id = SessionRecord::strip_dj_prefix(&pk_proto.identity_key)?;
             let remote_base = SessionRecord::strip_dj_prefix(&pk_proto.base_key)?;
-            let opk = self.one_time_pre_keys.remove(&pk_proto.pre_key_id);
+            let consumed_id = pk_proto.pre_key_id;
+            let opk = self.one_time_pre_keys.remove(&consumed_id);
 
             let mut session = SessionRecord::init_inbound(
                 self.identity.clone(),
@@ -708,13 +750,14 @@ impl SignalProtocolStore {
             );
             let plain = session.decrypt_msg(&pk_proto.message)?;
             self.sessions.insert(jid.to_string(), session);
-            Ok(plain)
+            Ok((plain, Some(consumed_id)))
         } else {
             let session = self
                 .sessions
                 .get_mut(jid)
                 .ok_or_else(|| format!("Sin sesión activa para {}", jid))?;
-            session.decrypt_msg(ciphertext)
+            let plain = session.decrypt_msg(ciphertext)?;
+            Ok((plain, None))
         }
     }
 
