@@ -24,6 +24,7 @@ message HandshakeMessage {
 message ClientPayload {
   message UserAgent {
     enum Platform {
+      UNKNOWN_PLATFORM = 0;
       WEB = 14;
     }
     Platform platform = 1;
@@ -59,10 +60,12 @@ message ClientPayload {
   uint32 sessionId = 9;
   bool shortConnect = 10;
   enum ConnectType {
+    UNKNOWN_CONNECT_TYPE = 0;
     WIFI_UNKNOWN = 1;
   }
   ConnectType connectType = 12;
   enum ConnectReason {
+    UNKNOWN_CONNECT_REASON = 0;
     USER_ACTIVATED = 1;
   }
   ConnectReason connectReason = 13;
