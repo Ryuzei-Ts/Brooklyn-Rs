@@ -1,6 +1,6 @@
 [package]
 name = "brooklyn-rs"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 
 [lib]
@@ -20,10 +20,11 @@ socket2 = { version = "0.5", features = ["all"] }
 futures-util = "0.3"
 bytes = "1"
 reqwest = { version = "0.12", features = ["stream", "rustls-tls", "json"] }
+flate2 = "1.0"
 
 prost = "0.12"
 snow = "0.9"
-curve25519-dalek = "4"
+curve25519-dalek = { version = "4", features = ["digest", "rand_core"] }
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 aes = "0.8"
