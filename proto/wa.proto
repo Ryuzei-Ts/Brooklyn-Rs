@@ -214,6 +214,16 @@ message StickerMessage {
   ContextInfo contextInfo = 17;
 }
 
+message HistorySyncNotification {
+  bytes fileSha256 = 1;
+  uint64 fileLength = 2;
+  bytes mediaKey = 3;
+  bytes fileEncSha256 = 4;
+  string directPath = 5;
+  uint32 syncType = 6;
+  uint32 chunkOrder = 7;
+}
+
 message ProtocolMessage {
   enum Type {
     REVOKE = 0;
@@ -227,6 +237,7 @@ message ProtocolMessage {
   MessageKey key = 1;
   Type type = 2;
   uint32 ephemeralExpiration = 4;
+  HistorySyncNotification historySyncNotification = 6;
   Message editedMessage = 14;
   int64 timestampMs = 15;
 }
@@ -251,6 +262,20 @@ message PollCreationMessage {
   repeated Option options = 3;
   uint32 selectableOptionsCount = 4;
   ContextInfo contextInfo = 5;
+}
+
+message InteractiveResponseMessage {
+  message Body {
+    string text = 1;
+  }
+  message NativeFlowResponseMessage {
+    string name = 1;
+    string paramsJson = 2;
+    int32 version = 3;
+  }
+  Body body = 1;
+  NativeFlowResponseMessage nativeFlowResponseMessage = 2;
+  ContextInfo contextInfo = 15;
 }
 
 message InteractiveMessage {
@@ -301,6 +326,7 @@ message Message {
   FutureProofMessage viewOnceMessage = 37;
   ReactionMessage reactionMessage = 46;
   PollCreationMessage pollCreationMessage = 49;
+  InteractiveResponseMessage interactiveResponseMessage = 52;
   FutureProofMessage viewOnceMessageV2 = 55;
   InteractiveMessage interactiveMessage = 61;
 }
