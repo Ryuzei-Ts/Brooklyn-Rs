@@ -22,6 +22,10 @@ function isMusl() {
 
 function getPlatformFile() {
   switch (platform) {
+    case 'android':
+      if (arch === 'arm64') return 'brooklyn-rs.android-arm64.node';
+      if (arch === 'arm') return 'brooklyn-rs.android-arm-eabi.node';
+      break;
     case 'win32':
       if (arch === 'x64') return 'brooklyn-rs.win32-x64-msvc.node';
       if (arch === 'arm64') return 'brooklyn-rs.win32-arm64-msvc.node';
@@ -53,7 +57,9 @@ if (existsSync(directNode)) {
     if (existsSync(localFile)) {
       nativeBinding = require(localFile);
     } else {
-      nativeBinding = require(`@brooklyn-rs/${getPlatformFile().replace('brooklyn-rs.', '').replace('.node', '')}`);
+      nativeBinding = require(
+        `@brooklyn-rs/${getPlatformFile().replace('brooklyn-rs.', '').replace('.node', '')}`
+      );
     }
   } catch (e) {
     loadError = e;
