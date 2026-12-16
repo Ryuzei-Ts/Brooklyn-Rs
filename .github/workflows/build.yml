@@ -32,7 +32,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler gcc-aarch64-linux-gnu libc6-dev-arm64-cross perl make
+          sudo apt-get install -y protobuf-compiler perl make
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -56,18 +56,18 @@ jobs:
       - name: Install JS dependencies
         run: npm install --ignore-scripts
 
-      - name: Build native module
+      - name: Build native module (native)
+        if: matrix.use_cross == false
         run: |
-          if [ "${{ matrix.use_cross }}" = "true" ]; then
-            npx napi build --platform --release --target ${{ matrix.target }} --cross-compile
-          else
-            npx napi build --platform --release --target ${{ matrix.target }}
-          fi
+          npx napi build --platform --release --target ${{ matrix.target }}
           npx tsc
 
-      - name: Rename artifact
+      - name: Build native module (cross)
+        if: matrix.use_cross == true
         run: |
-          cp brooklyn-rs.linux-*.node ${{ matrix.node_name }} 2>/dev/null || true
+          cross build --release --target ${{ matrix.target }}
+          cp "target/${{ matrix.target }}/release/libbrooklyn_rs.so" "${{ matrix.node_name }}"
+          npx tsc
 
       - name: Upload binary artifact
         uses: actions/upload-artifact@v4
