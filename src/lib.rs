@@ -251,78 +251,17 @@ impl BrooklynClient {
     }
 
     #[napi]
-    pub async fn connect(
+    pub fn connect(
         &self,
         #[napi(ts_arg_type = "(err: Error | null, event: string) => void")] callback: JsFunction,
     ) -> Result<()> {
         let tsfn: ThreadsafeFunction<String, ErrorStrategy::CalleeHandled> =
             callback.create_threadsafe_function(0, |ctx| Ok(vec![ctx.value]))?;
 
-        let creds_snapshot = self.creds.lock().await.clone();
-        let is_registered = creds_snapshot.me_jid.is_some();
-
-        let username = creds_snapshot
-            .me_jid
-            .as_ref()
-            .and_then(|j| j.split('@').next())
-            .and_then(|u| u.split(':').next())
-            .and_then(|n| n.parse::<u64>().ok())
-            .unwrap_or(0);
-
-        let browser = self.config.browser.clone().unwrap_or_else(|| {
-            vec![
-                "Brooklyn-Rs".into(),
-                "Chrome".into(),
-                "128.0.0".into(),
-            ]
-        });
-        let manufacturer = browser.first().cloned().unwrap_or_else(|| "Brooklyn-Rs".into());
-        let device = browser.get(1).cloned().unwrap_or_else(|| "Chrome".into());
-        let os_version = browser.get(2).cloned().unwrap_or_else(|| "128.0.0".into());
-
-        let ver = self.config.version.clone().unwrap_or_else(|| vec![2, 3000, 1015901307]);
-        let v_primary = ver.first().copied().unwrap_or(2);
-        let v_secondary = ver.get(1).copied().unwrap_or(3000);
-        let v_tertiary = ver.get(2).copied().unwrap_or(1015901307);
-
-        let push_name = self
-            .config
-            .push_name
-            .clone()
-            .unwrap_or_else(|| self.config.session_name.clone());
-        let lang = self.config.language.clone().unwrap_or_else(|| "es".into());
-        let country = self.config.country_code.clone().unwrap_or_else(|| "MX".into());
-
-        let payload = wa_proto::ClientPayload {
-            username,
-            passive: is_registered,
-            push_name,
-            connect_type: 1,
-            connect_reason: 1,
-            user_agent: Some(wa_proto::client_payload::UserAgent {
-                platform: 14,
-                app_version: Some(wa_proto::client_payload::user_agent::AppVersion {
-                    primary: v_primary,
-                    secondary: v_secondary,
-                    tertiary: v_tertiary,
-                }),
-                os_version,
-                manufacturer,
-                device,
-                release_channel: "RELEASE".into(),
-                locale_language_iso6391: lang,
-                locale_country_iso31661_alpha2: country,
-                ..Default::default()
-            }),
-            web_info: Some(wa_proto::client_payload::WebInfo {
-                web_sub_platform: 0,
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-
-        let iq_clone = self.iq.clone();
-        let store_clone = self.store.clone();
+        let config = self.config.clone();
+        let supervisor = self.supervisor.clone();
+        let iq = self.iq.clone();
+        let store = self.store.clone();
         let creds_arc = self.creds.clone();
         let signal_arc = self.signal.clone();
         let cdn_clone = self.cdn.clone();
@@ -330,378 +269,445 @@ impl BrooklynClient {
         let group_cache_clone = self.group_cache.clone();
         let retry_cache_clone = self.retry_cache.clone();
         let reject_calls_flag = self.auto_reject_calls.clone();
-        let transport_slot = self.supervisor.active_transport.clone();
-        let tsfn_node = tsfn.clone();
 
-        let mut status_rx = self.supervisor.start_loop(
-            creds_snapshot.clone(),
-            payload,
-            self.config.proxy_url.clone(),
-            move |node| {
-                if iq_clone.resolve(node.clone()) {
-                    return;
-                }
+        tokio::spawn(async move {
+            let creds_snapshot = creds_arc.lock().await.clone();
+            let is_registered = creds_snapshot.me_jid.is_some();
 
-                if let Some(qr_ref) = extract_qr_ref(&node) {
-                    let qr_data = encode_qr_payload(&qr_ref, &creds_snapshot);
-                    tsfn_node.call(
-                        Ok(serde_json::json!({"event": "connection.update", "qr": qr_data})
-                            .to_string()),
-                        ThreadsafeFunctionCallMode::NonBlocking,
-                    );
-                    return;
-                }
+            let username = creds_snapshot
+                .me_jid
+                .as_ref()
+                .and_then(|j| j.split('@').next())
+                .and_then(|u| u.split(':').next())
+                .and_then(|n| n.parse::<u64>().ok())
+                .unwrap_or(0);
 
-                let transport_slot_inner = transport_slot.clone();
-                let store_inner = store_clone.clone();
-                let creds_inner = creds_arc.clone();
-                let signal_inner = signal_arc.clone();
-                let iq_inner = iq_clone.clone();
-                let cdn_inner = cdn_clone.clone();
-                let dev_cache_inner = device_cache_clone.clone();
-                let grp_cache_inner = group_cache_clone.clone();
-                let retry_inner = retry_cache_clone.clone();
-                let reject_flag = reject_calls_flag.clone();
-                let tsfn_inner = tsfn_node.clone();
+            let browser = config.browser.clone().unwrap_or_else(|| {
+                vec![
+                    "Brooklyn-Rs".into(),
+                    "Chrome".into(),
+                    "128.0.0".into(),
+                ]
+            });
+            let manufacturer = browser.first().cloned().unwrap_or_else(|| "Brooklyn-Rs".into());
+            let device = browser.get(1).cloned().unwrap_or_else(|| "Chrome".into());
+            let os_version = browser.get(2).cloned().unwrap_or_else(|| "128.0.0".into());
 
-                tokio::spawn(async move {
-                    if node.tag == "call" {
-                        let guard = transport_slot_inner.lock().await;
-                        if let Some(nt) = guard.as_ref() {
-                            let _ = send_stanza_ack(nt, &node).await;
-                            if reject_flag.load(Ordering::SeqCst) {
-                                if let Ok(Some((from, call_id, is_video))) =
-                                    reject_incoming_call(nt, &node).await
-                                {
-                                    tsfn_inner.call(
-                                        Ok(serde_json::json!({
-                                            "event": "call",
-                                            "from": from,
-                                            "id": call_id,
-                                            "isVideo": is_video,
-                                            "status": "reject"
-                                        })
-                                        .to_string()),
-                                        ThreadsafeFunctionCallMode::NonBlocking,
-                                    );
-                                }
-                            }
-                        }
+            let ver = config.version.clone().unwrap_or_else(|| vec![2, 3000, 1015901307]);
+            let v_primary = ver.first().copied().unwrap_or(2);
+            let v_secondary = ver.get(1).copied().unwrap_or(3000);
+            let v_tertiary = ver.get(2).copied().unwrap_or(1015901307);
+
+            let push_name = config
+                .push_name
+                .clone()
+                .unwrap_or_else(|| config.session_name.clone());
+            let lang = config.language.clone().unwrap_or_else(|| "es".into());
+            let country = config.country_code.clone().unwrap_or_else(|| "MX".into());
+
+            let payload = wa_proto::ClientPayload {
+                username,
+                passive: is_registered,
+                push_name,
+                connect_type: 1,
+                connect_reason: 1,
+                user_agent: Some(wa_proto::client_payload::UserAgent {
+                    platform: 14,
+                    app_version: Some(wa_proto::client_payload::user_agent::AppVersion {
+                        primary: v_primary,
+                        secondary: v_secondary,
+                        tertiary: v_tertiary,
+                    }),
+                    os_version,
+                    manufacturer,
+                    device,
+                    release_channel: "RELEASE".into(),
+                    locale_language_iso6391: lang,
+                    locale_country_iso31661_alpha2: country,
+                    ..Default::default()
+                }),
+                web_info: Some(wa_proto::client_payload::WebInfo {
+                    web_sub_platform: 0,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+
+            let iq_clone = iq.clone();
+            let store_clone = store.clone();
+            let creds_inner_arc = creds_arc.clone();
+            let signal_inner_arc = signal_arc.clone();
+            let transport_slot = supervisor.active_transport.clone();
+            let tsfn_node = tsfn.clone();
+
+            let mut status_rx = supervisor.start_loop(
+                creds_snapshot.clone(),
+                payload,
+                config.proxy_url.clone(),
+                move |node| {
+                    if iq_clone.resolve(node.clone()) {
                         return;
                     }
 
-                    if node.tag == "iq" {
-                        if let Some(NodeContent::Children(children)) = &node.content {
-                            if children.iter().any(|c| c.tag == "pair-device-sign") {
-                                let guard = transport_slot_inner.lock().await;
-                                if let Some(nt) = guard.as_ref() {
-                                    let mut c_guard = creds_inner.lock().await;
-                                    if let Ok(jid) = handle_pair_device_sign(
-                                        nt,
-                                        &store_inner,
-                                        &mut c_guard,
-                                        &node,
-                                    )
-                                    .await
+                    if let Some(qr_ref) = extract_qr_ref(&node) {
+                        let qr_data = encode_qr_payload(&qr_ref, &creds_snapshot);
+                        tsfn_node.call(
+                            Ok(serde_json::json!({"event": "connection.update", "qr": qr_data})
+                                .to_string()),
+                            ThreadsafeFunctionCallMode::NonBlocking,
+                        );
+                        return;
+                    }
+
+                    let transport_slot_inner = transport_slot.clone();
+                    let store_inner = store_clone.clone();
+                    let creds_inner = creds_inner_arc.clone();
+                    let signal_inner = signal_inner_arc.clone();
+                    let iq_inner = iq_clone.clone();
+                    let cdn_inner = cdn_clone.clone();
+                    let dev_cache_inner = device_cache_clone.clone();
+                    let grp_cache_inner = group_cache_clone.clone();
+                    let retry_inner = retry_cache_clone.clone();
+                    let reject_flag = reject_calls_flag.clone();
+                    let tsfn_inner = tsfn_node.clone();
+
+                    tokio::spawn(async move {
+                        if node.tag == "call" {
+                            let guard = transport_slot_inner.lock().await;
+                            if let Some(nt) = guard.as_ref() {
+                                let _ = send_stanza_ack(nt, &node).await;
+                                if reject_flag.load(Ordering::SeqCst) {
+                                    if let Ok(Some((from, call_id, is_video))) =
+                                        reject_incoming_call(nt, &node).await
                                     {
-                                        let sig_guard = signal_inner.lock().await;
-                                        let _ = upload_pre_keys(&iq_inner, nt, &sig_guard).await;
                                         tsfn_inner.call(
                                             Ok(serde_json::json!({
-                                                "event": "connection.update",
-                                                "connection": "open",
-                                                "jid": jid
+                                                "event": "call",
+                                                "from": from,
+                                                "id": call_id,
+                                                "isVideo": is_video,
+                                                "status": "reject"
                                             })
                                             .to_string()),
                                             ThreadsafeFunctionCallMode::NonBlocking,
                                         );
                                     }
                                 }
-                                return;
+                            }
+                            return;
+                        }
+
+                        if node.tag == "iq" {
+                            if let Some(NodeContent::Children(children)) = &node.content {
+                                if children.iter().any(|c| c.tag == "pair-device-sign") {
+                                    let guard = transport_slot_inner.lock().await;
+                                    if let Some(nt) = guard.as_ref() {
+                                        let mut c_guard = creds_inner.lock().await;
+                                        if let Ok(jid) = handle_pair_device_sign(
+                                            nt,
+                                            &store_inner,
+                                            &mut c_guard,
+                                            &node,
+                                        )
+                                        .await
+                                        {
+                                            let sig_guard = signal_inner.lock().await;
+                                            let _ = upload_pre_keys(&iq_inner, nt, &sig_guard).await;
+                                            tsfn_inner.call(
+                                                Ok(serde_json::json!({
+                                                    "event": "connection.update",
+                                                    "connection": "open",
+                                                    "jid": jid
+                                                })
+                                                .to_string()),
+                                                ThreadsafeFunctionCallMode::NonBlocking,
+                                            );
+                                        }
+                                    }
+                                    return;
+                                }
                             }
                         }
-                    }
 
-                    if node.tag == "notification" {
-                        {
+                        if node.tag == "notification" {
+                            {
+                                let guard = transport_slot_inner.lock().await;
+                                if let Some(nt) = guard.as_ref() {
+                                    let _ = send_stanza_ack(nt, &node).await;
+                                }
+                            }
+
+                            let n_type = node.attrs.get("type").cloned().unwrap_or_default();
+                            let from = node.attrs.get("from").cloned().unwrap_or_default();
+
+                            if n_type == "encrypt" {
+                                let guard = transport_slot_inner.lock().await;
+                                if let Some(nt) = guard.as_ref() {
+                                    let mut sig = signal_inner.lock().await;
+                                    let _ = replenish_pre_keys_if_needed(
+                                        &iq_inner,
+                                        nt,
+                                        &mut sig,
+                                        &store_inner,
+                                        true,
+                                    )
+                                    .await;
+                                }
+                            } else if n_type == "devices" {
+                                dev_cache_inner.invalidate(&from);
+                            } else if n_type == "w:gp2" {
+                                grp_cache_inner.invalidate(&from);
+                                tsfn_inner.call(
+                                    Ok(serde_json::json!({
+                                        "event": "groups.update",
+                                        "id": from,
+                                        "attrs": node.attrs
+                                    })
+                                    .to_string()),
+                                    ThreadsafeFunctionCallMode::NonBlocking,
+                                );
+                            } else if n_type == "server_sync" {
+                                let guard = transport_slot_inner.lock().await;
+                                if let Some(nt) = guard.as_ref() {
+                                    if let Some(NodeContent::Children(children)) = &node.content {
+                                        for c in children {
+                                            if c.tag == "collection" {
+                                                if let Some(name) = c.attrs.get("name") {
+                                                    if let Ok(sync_res) = sync_app_state_collection(
+                                                        &iq_inner,
+                                                        nt,
+                                                        &store_inner,
+                                                        name,
+                                                    )
+                                                    .await
+                                                    {
+                                                        if !sync_res.contacts.is_empty() {
+                                                            tsfn_inner.call(
+                                                                Ok(serde_json::json!({
+                                                                    "event": "contacts.upsert",
+                                                                    "contacts": sync_res.contacts
+                                                                })
+                                                                .to_string()),
+                                                                ThreadsafeFunctionCallMode::NonBlocking,
+                                                            );
+                                                        }
+                                                        if !sync_res.chats.is_empty() {
+                                                            tsfn_inner.call(
+                                                                Ok(serde_json::json!({
+                                                                    "event": "chats.update",
+                                                                    "chats": sync_res.chats
+                                                                })
+                                                                .to_string()),
+                                                                ThreadsafeFunctionCallMode::NonBlocking,
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            return;
+                        }
+
+                        if node.tag == "receipt" {
                             let guard = transport_slot_inner.lock().await;
                             if let Some(nt) = guard.as_ref() {
                                 let _ = send_stanza_ack(nt, &node).await;
-                            }
-                        }
-
-                        let n_type = node.attrs.get("type").cloned().unwrap_or_default();
-                        let from = node.attrs.get("from").cloned().unwrap_or_default();
-
-                        if n_type == "encrypt" {
-                            let guard = transport_slot_inner.lock().await;
-                            if let Some(nt) = guard.as_ref() {
                                 let mut sig = signal_inner.lock().await;
-                                let _ = replenish_pre_keys_if_needed(
-                                    &iq_inner,
-                                    nt,
-                                    &mut sig,
-                                    &store_inner,
-                                    true,
-                                )
-                                .await;
+                                if let Ok(Some((from, msg_id, count))) = retry_inner
+                                    .handle_retry_and_resend(
+                                        &iq_inner,
+                                        nt,
+                                        &mut sig,
+                                        &store_inner,
+                                        &node,
+                                    )
+                                    .await
+                                {
+                                    tsfn_inner.call(
+                                        Ok(serde_json::json!({
+                                            "event": "messages.retry",
+                                            "from": from,
+                                            "id": msg_id,
+                                            "count": count
+                                        })
+                                        .to_string()),
+                                        ThreadsafeFunctionCallMode::NonBlocking,
+                                    );
+                                    return;
+                                }
                             }
-                        } else if n_type == "devices" {
-                            dev_cache_inner.invalidate(&from);
-                        } else if n_type == "w:gp2" {
-                            grp_cache_inner.invalidate(&from);
                             tsfn_inner.call(
                                 Ok(serde_json::json!({
-                                    "event": "groups.update",
-                                    "id": from,
+                                    "event": "message-receipt.update",
                                     "attrs": node.attrs
                                 })
                                 .to_string()),
                                 ThreadsafeFunctionCallMode::NonBlocking,
                             );
-                        } else if n_type == "server_sync" {
-                            let guard = transport_slot_inner.lock().await;
-                            if let Some(nt) = guard.as_ref() {
-                                if let Some(NodeContent::Children(children)) = &node.content {
-                                    for c in children {
-                                        if c.tag == "collection" {
-                                            if let Some(name) = c.attrs.get("name") {
-                                                if let Ok(sync_res) = sync_app_state_collection(
-                                                    &iq_inner,
-                                                    nt,
-                                                    &store_inner,
-                                                    name,
-                                                )
-                                                .await
-                                                {
-                                                    if !sync_res.contacts.is_empty() {
-                                                        tsfn_inner.call(
-                                                            Ok(serde_json::json!({
-                                                                "event": "contacts.upsert",
-                                                                "contacts": sync_res.contacts
-                                                            })
-                                                            .to_string()),
-                                                            ThreadsafeFunctionCallMode::NonBlocking,
-                                                        );
-                                                    }
-                                                    if !sync_res.chats.is_empty() {
-                                                        tsfn_inner.call(
-                                                            Ok(serde_json::json!({
-                                                                "event": "chats.update",
-                                                                "chats": sync_res.chats
-                                                            })
-                                                            .to_string()),
-                                                            ThreadsafeFunctionCallMode::NonBlocking,
-                                                        );
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
+                            return;
+                        }
+
+                        if node.tag == "presence" || node.tag == "chatstate" {
+                            tsfn_inner.call(
+                                Ok(serde_json::json!({
+                                    "event": "presence.update",
+                                    "attrs": node.attrs
+                                })
+                                .to_string()),
+                                ThreadsafeFunctionCallMode::NonBlocking,
+                            );
+                            return;
+                        }
+
+                        if node.tag == "message" {
+                            let from = node.attrs.get("from").cloned().unwrap_or_default();
+                            let msg_id = node.attrs.get("id").cloned().unwrap_or_default();
+                            let participant = node.attrs.get("participant").cloned();
+                            let sender = participant.clone().unwrap_or_else(|| from.clone());
+
+                            {
+                                let guard = transport_slot_inner.lock().await;
+                                if let Some(nt) = guard.as_ref() {
+                                    let _ = send_receipt_ack(
+                                        nt,
+                                        &from,
+                                        &msg_id,
+                                        participant.as_deref(),
+                                        None,
+                                    )
+                                    .await;
                                 }
                             }
-                        }
-                        return;
-                    }
 
-                    if node.tag == "receipt" {
-                        let guard = transport_slot_inner.lock().await;
-                        if let Some(nt) = guard.as_ref() {
-                            let _ = send_stanza_ack(nt, &node).await;
-                            let mut sig = signal_inner.lock().await;
-                            if let Ok(Some((from, msg_id, count))) = retry_inner
-                                .handle_retry_and_resend(
-                                    &iq_inner,
-                                    nt,
-                                    &mut sig,
-                                    &store_inner,
-                                    &node,
-                                )
+                            let me_jid = creds_inner
+                                .lock()
                                 .await
-                            {
-                                tsfn_inner.call(
-                                    Ok(serde_json::json!({
-                                        "event": "messages.retry",
-                                        "from": from,
-                                        "id": msg_id,
-                                        "count": count
-                                    })
-                                    .to_string()),
-                                    ThreadsafeFunctionCallMode::NonBlocking,
-                                );
-                                return;
-                            }
-                        }
-                        tsfn_inner.call(
-                            Ok(serde_json::json!({
-                                "event": "message-receipt.update",
-                                "attrs": node.attrs
-                            })
-                            .to_string()),
-                            ThreadsafeFunctionCallMode::NonBlocking,
-                        );
-                        return;
-                    }
+                                .me_jid
+                                .clone()
+                                .unwrap_or_default();
 
-                    if node.tag == "presence" || node.tag == "chatstate" {
-                        tsfn_inner.call(
-                            Ok(serde_json::json!({
-                                "event": "presence.update",
-                                "attrs": node.attrs
-                            })
-                            .to_string()),
-                            ThreadsafeFunctionCallMode::NonBlocking,
-                        );
-                        return;
-                    }
-
-                    if node.tag == "message" {
-                        let from = node.attrs.get("from").cloned().unwrap_or_default();
-                        let msg_id = node.attrs.get("id").cloned().unwrap_or_default();
-                        let participant = node.attrs.get("participant").cloned();
-                        let sender = participant.clone().unwrap_or_else(|| from.clone());
-
-                        {
-                            let guard = transport_slot_inner.lock().await;
-                            if let Some(nt) = guard.as_ref() {
-                                let _ = send_receipt_ack(
-                                    nt,
-                                    &from,
-                                    &msg_id,
-                                    participant.as_deref(),
-                                    None,
-                                )
-                                .await;
-                            }
-                        }
-
-                        let me_jid = creds_inner
-                            .lock()
-                            .await
-                            .me_jid
-                            .clone()
-                            .unwrap_or_default();
-
-                        if let Some(NodeContent::Children(children)) = &node.content {
-                            for child in children {
-                                if child.tag == "enc" {
-                                    let enc_type = child
-                                        .attrs
-                                        .get("type")
-                                        .cloned()
-                                        .unwrap_or_else(|| "msg".into());
-                                    if let Some(NodeContent::Bytes(cipher)) = &child.content {
-                                        let mut sig = signal_inner.lock().await;
-                                        let dec_res = if enc_type == "skmsg" {
-                                            sig.decrypt_group_message(&from, &sender, cipher)
-                                        } else {
-                                            match sig.decrypt_from_jid(&sender, &enc_type, cipher) {
-                                                Ok((plain, consumed_opk)) => {
-                                                    if let Some(opk_id) = consumed_opk {
-                                                        let _ = store_inner.delete_pre_key(opk_id);
+                            if let Some(NodeContent::Children(children)) = &node.content {
+                                for child in children {
+                                    if child.tag == "enc" {
+                                        let enc_type = child
+                                            .attrs
+                                            .get("type")
+                                            .cloned()
+                                            .unwrap_or_else(|| "msg".into());
+                                        if let Some(NodeContent::Bytes(cipher)) = &child.content {
+                                            let mut sig = signal_inner.lock().await;
+                                            let dec_res = if enc_type == "skmsg" {
+                                                sig.decrypt_group_message(&from, &sender, cipher)
+                                            } else {
+                                                match sig.decrypt_from_jid(&sender, &enc_type, cipher) {
+                                                    Ok((plain, consumed_opk)) => {
+                                                        if let Some(opk_id) = consumed_opk {
+                                                            let _ = store_inner.delete_pre_key(opk_id);
+                                                        }
+                                                        if let Some(sess) = sig.sessions.get(&sender) {
+                                                            let _ =
+                                                                store_inner.save_session(&sender, sess);
+                                                        }
+                                                        Ok(plain)
                                                     }
-                                                    if let Some(sess) = sig.sessions.get(&sender) {
-                                                        let _ =
-                                                            store_inner.save_session(&sender, sess);
-                                                    }
-                                                    Ok(plain)
+                                                    Err(e) => Err(e),
                                                 }
-                                                Err(e) => Err(e),
-                                            }
-                                        };
+                                            };
 
-                                        if let Ok(plain) = dec_res {
-                                            if let Ok((proto, dsm_dest)) =
-                                                unwrap_and_unpad_proto(&plain)
-                                            {
-                                                if let Some(sk_dist) =
-                                                    &proto.sender_key_distribution_message
+                                            if let Ok(plain) = dec_res {
+                                                if let Ok((proto, dsm_dest)) =
+                                                    unwrap_and_unpad_proto(&plain)
                                                 {
-                                                    let _ = sig.process_sender_key_distribution(
-                                                        &sk_dist.group_id,
-                                                        &sender,
-                                                        &sk_dist
-                                                            .axolotl_sender_key_distribution_message,
-                                                    );
-                                                    let sk_key =
-                                                        format!("{}::{}", sk_dist.group_id, sender);
-                                                    if let Some(rec) = sig.sender_keys.get(&sk_key)
+                                                    if let Some(sk_dist) =
+                                                        &proto.sender_key_distribution_message
                                                     {
-                                                        let _ = store_inner
-                                                            .save_sender_key(&sk_key, rec);
+                                                        let _ = sig.process_sender_key_distribution(
+                                                            &sk_dist.group_id,
+                                                            &sender,
+                                                            &sk_dist
+                                                                .axolotl_sender_key_distribution_message,
+                                                        );
+                                                        let sk_key =
+                                                            format!("{}::{}", sk_dist.group_id, sender);
+                                                        if let Some(rec) = sig.sender_keys.get(&sk_key)
+                                                        {
+                                                            let _ = store_inner
+                                                                .save_sender_key(&sk_key, rec);
+                                                        }
                                                     }
-                                                }
 
-                                                if let Some(prot) = &proto.protocol_message {
-                                                    if let Some(share) =
-                                                        &prot.app_state_sync_key_share
-                                                    {
-                                                        for k in &share.keys {
-                                                            if let (Some(kid), Some(kdata)) =
-                                                                (&k.key_id, &k.key_data)
-                                                            {
-                                                                let _ = store_inner
-                                                                    .save_app_state_key(
-                                                                        &kid.key_id,
-                                                                        &kdata.key_data,
-                                                                    );
+                                                    if let Some(prot) = &proto.protocol_message {
+                                                        if let Some(share) =
+                                                            &prot.app_state_sync_key_share
+                                                        {
+                                                            for k in &share.keys {
+                                                                if let (Some(kid), Some(kdata)) =
+                                                                    (&k.key_id, &k.key_data)
+                                                                {
+                                                                    let _ = store_inner
+                                                                        .save_app_state_key(
+                                                                            &kid.key_id,
+                                                                            &kdata.key_data,
+                                                                        );
+                                                                }
                                                             }
                                                         }
-                                                    }
-                                                    if let Some(hs_notif) =
-                                                        &prot.history_sync_notification
-                                                    {
-                                                        if let Ok(hs_json) =
-                                                            process_history_sync_notification(
-                                                                &cdn_inner,
-                                                                hs_notif,
-                                                            )
-                                                            .await
+                                                        if let Some(hs_notif) =
+                                                            &prot.history_sync_notification
                                                         {
-                                                            tsfn_inner.call(
-                                                                Ok(hs_json.to_string()),
-                                                                ThreadsafeFunctionCallMode::NonBlocking,
-                                                            );
+                                                            if let Ok(hs_json) =
+                                                                process_history_sync_notification(
+                                                                    &cdn_inner,
+                                                                    hs_notif,
+                                                                )
+                                                                .await
+                                                            {
+                                                                tsfn_inner.call(
+                                                                    Ok(hs_json.to_string()),
+                                                                    ThreadsafeFunctionCallMode::NonBlocking,
+                                                                );
+                                                            }
+                                                            continue;
                                                         }
-                                                        continue;
                                                     }
+
+                                                    let from_me = dsm_dest.is_some()
+                                                        || DeviceCache::same_user(&sender, &me_jid);
+                                                    let chat_jid =
+                                                        dsm_dest.unwrap_or_else(|| from.clone());
+
+                                                    let json_ev = serialize_parsed_message(
+                                                        &store_inner,
+                                                        &chat_jid,
+                                                        participant.as_deref(),
+                                                        &msg_id,
+                                                        from_me,
+                                                        &proto,
+                                                    );
+                                                    tsfn_inner.call(
+                                                        Ok(json_ev.to_string()),
+                                                        ThreadsafeFunctionCallMode::NonBlocking,
+                                                    );
                                                 }
-
-                                                let from_me = dsm_dest.is_some()
-                                                    || DeviceCache::same_user(&sender, &me_jid);
-                                                let chat_jid =
-                                                    dsm_dest.unwrap_or_else(|| from.clone());
-
-                                                let json_ev = serialize_parsed_message(
-                                                    &store_inner,
-                                                    &chat_jid,
-                                                    participant.as_deref(),
-                                                    &msg_id,
-                                                    from_me,
-                                                    &proto,
-                                                );
-                                                tsfn_inner.call(
-                                                    Ok(json_ev.to_string()),
-                                                    ThreadsafeFunctionCallMode::NonBlocking,
-                                                );
                                             }
                                         }
                                     }
                                 }
                             }
                         }
-                    }
-                });
-            },
-        );
+                    });
+                },
+            );
 
-        let transport_status = self.supervisor.active_transport.clone();
-        let iq_status = self.iq.clone();
-        let signal_status = self.signal.clone();
-        let store_status = self.store.clone();
-        let mark_online = self.config.mark_online_on_connect.unwrap_or(true);
+            let transport_status = supervisor.active_transport.clone();
+            let iq_status = iq.clone();
+            let signal_status = signal_arc.clone();
+            let store_status = store.clone();
+            let mark_online = config.mark_online_on_connect.unwrap_or(true);
 
-        tokio::spawn(async move {
             while let Some(st) = status_rx.recv().await {
                 if st == "open" {
                     let guard = transport_status.lock().await;
@@ -813,11 +819,11 @@ impl BrooklynClient {
 
         let proto = if ctx.is_some() {
             wa_proto::Message {
-                extended_text_message: Some(wa_proto::ExtendedTextMessage {
+                extended_text_message: Some(Box::new(wa_proto::ExtendedTextMessage {
                     text,
-                    context_info: ctx,
+                    context_info: ctx.map(Box::new),
                     ..Default::default()
-                }),
+                })),
                 ..Default::default()
             }
         } else {
@@ -887,7 +893,7 @@ impl BrooklynClient {
 
         let base_proto = match media_kind.as_str() {
             "video" => wa_proto::Message {
-                video_message: Some(wa_proto::VideoMessage {
+                video_message: Some(Box::new(wa_proto::VideoMessage {
                     url,
                     direct_path,
                     mimetype,
@@ -899,13 +905,13 @@ impl BrooklynClient {
                     media_key_timestamp: ts,
                     view_once: vo,
                     ..Default::default()
-                }),
+                })),
                 ..Default::default()
             },
             "audio" => {
                 let ameta = extract_audio_meta(raw);
                 wa_proto::Message {
-                    audio_message: Some(wa_proto::AudioMessage {
+                    audio_message: Some(Box::new(wa_proto::AudioMessage {
                         url,
                         direct_path,
                         mimetype,
@@ -918,12 +924,12 @@ impl BrooklynClient {
                         file_length,
                         media_key_timestamp: ts,
                         ..Default::default()
-                    }),
+                    })),
                     ..Default::default()
                 }
             }
             "document" => wa_proto::Message {
-                document_message: Some(wa_proto::DocumentMessage {
+                document_message: Some(Box::new(wa_proto::DocumentMessage {
                     url,
                     direct_path,
                     mimetype,
@@ -934,13 +940,13 @@ impl BrooklynClient {
                     file_length,
                     media_key_timestamp: ts,
                     ..Default::default()
-                }),
+                })),
                 ..Default::default()
             },
             "sticker" => {
                 let imeta = extract_image_meta(raw);
                 wa_proto::Message {
-                    sticker_message: Some(wa_proto::StickerMessage {
+                    sticker_message: Some(Box::new(wa_proto::StickerMessage {
                         url,
                         direct_path,
                         mimetype,
@@ -952,14 +958,14 @@ impl BrooklynClient {
                         file_length,
                         media_key_timestamp: ts,
                         ..Default::default()
-                    }),
+                    })),
                     ..Default::default()
                 }
             }
             _ => {
                 let imeta = extract_image_meta(raw);
                 wa_proto::Message {
-                    image_message: Some(wa_proto::ImageMessage {
+                    image_message: Some(Box::new(wa_proto::ImageMessage {
                         url,
                         direct_path,
                         mimetype,
@@ -974,7 +980,7 @@ impl BrooklynClient {
                         media_key_timestamp: ts,
                         view_once: vo,
                         ..Default::default()
-                    }),
+                    })),
                     ..Default::default()
                 }
             }
@@ -1051,13 +1057,13 @@ impl BrooklynClient {
         let mut sig = self.signal.lock().await;
 
         let proto = wa_proto::Message {
-            location_message: Some(wa_proto::LocationMessage {
+            location_message: Some(Box::new(wa_proto::LocationMessage {
                 degrees_latitude: latitude,
                 degrees_longitude: longitude,
                 name: name.unwrap_or_default(),
                 address: address.unwrap_or_default(),
                 ..Default::default()
-            }),
+            })),
             ..Default::default()
         };
 
@@ -1091,11 +1097,11 @@ impl BrooklynClient {
         let mut sig = self.signal.lock().await;
 
         let proto = wa_proto::Message {
-            contact_message: Some(wa_proto::ContactMessage {
+            contact_message: Some(Box::new(wa_proto::ContactMessage {
                 display_name,
                 vcard,
                 ..Default::default()
-            }),
+            })),
             ..Default::default()
         };
 
@@ -1140,12 +1146,12 @@ impl BrooklynClient {
             .collect();
 
         let proto = wa_proto::Message {
-            poll_creation_message: Some(wa_proto::PollCreationMessage {
+            poll_creation_message: Some(Box::new(wa_proto::PollCreationMessage {
                 name,
                 options: opts,
                 selectable_options_count: selectable_count,
                 ..Default::default()
-            }),
+            })),
             message_context_info: Some(wa_proto::MessageContextInfo {
                 message_secret: secret.clone(),
             }),
@@ -1238,7 +1244,7 @@ impl BrooklynClient {
         let mut sig = self.signal.lock().await;
 
         let proto = wa_proto::Message {
-            protocol_message: Some(wa_proto::ProtocolMessage {
+            protocol_message: Some(Box::new(wa_proto::ProtocolMessage {
                 key: Some(wa_proto::MessageKey {
                     remote_jid: jid.clone(),
                     from_me: true,
@@ -1252,7 +1258,7 @@ impl BrooklynClient {
                 })),
                 timestamp_ms: now_unix() * 1000,
                 ..Default::default()
-            }),
+            })),
             ..Default::default()
         };
 
@@ -1287,7 +1293,7 @@ impl BrooklynClient {
         let mut sig = self.signal.lock().await;
 
         let proto = wa_proto::Message {
-            protocol_message: Some(wa_proto::ProtocolMessage {
+            protocol_message: Some(Box::new(wa_proto::ProtocolMessage {
                 key: Some(wa_proto::MessageKey {
                     remote_jid: jid.clone(),
                     from_me,
@@ -1296,7 +1302,7 @@ impl BrooklynClient {
                 }),
                 r#type: 0,
                 ..Default::default()
-            }),
+            })),
             ..Default::default()
         };
 
