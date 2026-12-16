@@ -4,7 +4,11 @@ const https = require('https');
 const path = require('path');
 
 const root = path.resolve(__dirname, '..');
-const hasBinary = readdirSync(root).some((f) => f.endsWith('.node'));
+
+function hasAnyNodeBinary() {
+  if (!existsSync(root)) return false;
+  return readdirSync(root).some((f) => f.endsWith('.node'));
+}
 
 function isMusl() {
   try {
@@ -27,6 +31,7 @@ function getBinaryFilename() {
     return isMusl() ? 'brooklyn-rs.linux-arm64-musl.node' : 'brooklyn-rs.linux-arm64-gnu.node';
   }
   if (platform === 'win32' && arch === 'x64') return 'brooklyn-rs.win32-x64-msvc.node';
+  if (platform === 'win32' && arch === 'arm64') return 'brooklyn-rs.win32-arm64-msvc.node';
   if (platform === 'darwin' && arch === 'arm64') return 'brooklyn-rs.darwin-arm64.node';
   if (platform === 'darwin' && arch === 'x64') return 'brooklyn-rs.darwin-x64.node';
   throw new Error(`Plataforma no soportada: ${platform}-${arch}`);
@@ -46,7 +51,7 @@ function downloadFile(url, dest) {
         res.pipe(file);
         file.on('finish', () => file.close(resolve));
         file.on('error', (err) => {
-          unlinkSync(dest);
+          try { unlinkSync(dest); } catch {}
           reject(err);
         });
       })
@@ -54,26 +59,47 @@ function downloadFile(url, dest) {
   });
 }
 
-(async () => {
-  if (hasBinary) return;
-
+function tryBuildFromSource() {
   let hasCargo = false;
   try {
     execSync('cargo --version', { stdio: 'ignore' });
     hasCargo = true;
   } catch {}
+  if (!hasCargo) return false;
 
-  if (hasCargo) {
-    console.log('[Brooklyn-Rs] Compilando binario nativo en Rust...');
+  console.log('[Brooklyn-Rs] Compilando binario nativo en Rust...');
+  try {
     execSync('npm run build', { cwd: root, stdio: 'inherit' });
-    return;
+    return hasAnyNodeBinary();
+  } catch (e) {
+    console.warn('[Brooklyn-Rs] Build desde fuente falló, intentando descarga precompilada...');
+    return false;
   }
+}
 
+async function tryDownload() {
   const fileName = getBinaryFilename();
   const dest = path.join(root, fileName);
   const url = `https://github.com/Ryuzei-Ts/Brooklyn-Rs/releases/download/latest-native/${fileName}`;
-
   console.log(`[Brooklyn-Rs] Descargando binario precompilado (${fileName})...`);
   await downloadFile(url, dest);
+  if (!existsSync(dest)) {
+    throw new Error('La descarga completó pero el archivo no existe');
+  }
   console.log('[Brooklyn-Rs] Binario instalado correctamente.');
+}
+
+(async () => {
+  if (hasAnyNodeBinary()) return;
+
+  if (tryBuildFromSource()) return;
+
+  try {
+    await tryDownload();
+  } catch (e) {
+    console.error('[Brooklyn-Rs] No se pudo instalar el binario nativo:', e.message);
+    console.error('Instala Rust (https://rustup.rs) o descarga manualmente el binario desde:');
+    console.error('https://github.com/Ryuzei-Ts/Brooklyn-Rs/releases');
+    process.exit(1);
+  }
 })();
