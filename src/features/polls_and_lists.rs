@@ -98,12 +98,12 @@ pub fn build_list_message(
     };
 
     let interactive = wa_proto::InteractiveMessage {
-        header: Some(wa_proto::interactive_message::Header {
+        header: Some(Box::new(wa_proto::interactive_message::Header {
             title: title.to_string(),
             subtitle: String::new(),
             has_media_attachment: false,
             image_message: None,
-        }),
+        })),
         body: Some(wa_proto::interactive_message::Body {
             text: body.to_string(),
         }),
@@ -120,14 +120,14 @@ pub fn build_list_message(
     };
 
     let inner = wa_proto::Message {
-        interactive_message: Some(interactive),
+        interactive_message: Some(Box::new(interactive)),
         ..Default::default()
     };
 
     let wrapped = wa_proto::Message {
-        view_once_message: Some(wa_proto::FutureProofMessage {
-            message: Some(inner),
-        }),
+        view_once_message: Some(Box::new(wa_proto::FutureProofMessage {
+            message: Some(Box::new(inner)),
+        })),
         ..Default::default()
     };
 
@@ -191,12 +191,12 @@ pub fn build_carousel_message(
         }
 
         cards.push(wa_proto::InteractiveMessage {
-            header: Some(wa_proto::interactive_message::Header {
+            header: Some(Box::new(wa_proto::interactive_message::Header {
                 title: c_title,
                 subtitle: String::new(),
                 has_media_attachment: false,
                 image_message: None,
-            }),
+            })),
             body: Some(wa_proto::interactive_message::Body { text: c_body }),
             footer: Some(wa_proto::interactive_message::Footer { text: c_footer }),
             native_flow_message: Some(wa_proto::interactive_message::NativeFlowMessage {
@@ -226,14 +226,14 @@ pub fn build_carousel_message(
     };
 
     let inner = wa_proto::Message {
-        interactive_message: Some(interactive),
+        interactive_message: Some(Box::new(interactive)),
         ..Default::default()
     };
 
     let wrapped = wa_proto::Message {
-        view_once_message: Some(wa_proto::FutureProofMessage {
-            message: Some(inner),
-        }),
+        view_once_message: Some(Box::new(wa_proto::FutureProofMessage {
+            message: Some(Box::new(inner)),
+        })),
         ..Default::default()
     };
 
