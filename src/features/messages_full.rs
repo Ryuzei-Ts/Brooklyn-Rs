@@ -24,6 +24,7 @@ pub fn now_unix() -> i64 {
 pub fn build_context_info(
     quoted_id: Option<String>,
     quoted_participant: Option<String>,
+    quoted_text: Option<String>,
     mentions: Option<Vec<String>>,
     is_forwarded: bool,
     expiration: Option<u32>,
@@ -32,10 +33,19 @@ pub fn build_context_info(
         return None;
     }
 
+    let quoted_message = if quoted_id.is_some() {
+        Some(Box::new(wa_proto::Message {
+            conversation: quoted_text.unwrap_or_else(|| " ".to_string()),
+            ..Default::default()
+        }))
+    } else {
+        None
+    };
+
     Some(wa_proto::ContextInfo {
         stanza_id: quoted_id.unwrap_or_default(),
         participant: quoted_participant.unwrap_or_default(),
-        quoted_message: None,
+        quoted_message,
         mentioned_jid: mentions.unwrap_or_default(),
         is_forwarded,
         expiration: expiration.unwrap_or(0),
@@ -72,11 +82,20 @@ pub async fn send_encrypted_proto_message(
     let msg_id = IqManager::generate_id();
     let padded_plain = encode_proto_padded(proto_msg);
 
-    let is_status = to_jid == "status@broadcast";
-    let is_group = to_jid.ends_with("@g.us") || is_status;
+    let normalized_to = if to_jid.ends_with("@g.us")
+        || to_jid == "status@broadcast"
+        || to_jid.ends_with("@newsletter")
+    {
+        to_jid.to_string()
+    } else {
+        DeviceCache::normalize_base_jid(to_jid)
+    };
+
+    let is_status = normalized_to == "status@broadcast";
+    let is_group = normalized_to.ends_with("@g.us") || is_status;
 
     let mut msg_attrs = HashMap::new();
-    msg_attrs.insert("to".into(), to_jid.to_string());
+    msg_attrs.insert("to".into(), normalized_to.clone());
     msg_attrs.insert("id".into(), msg_id.clone());
     msg_attrs.insert(
         "type".into(),
@@ -98,14 +117,16 @@ pub async fn send_encrypted_proto_message(
             }
             list
         } else {
-            let meta = group_cache.get_metadata(iq, transport, to_jid, false).await?;
+            let meta = group_cache
+                .get_metadata(iq, transport, &normalized_to, false)
+                .await?;
             meta.participants.into_iter().map(|p| p.id).collect()
         };
 
         let (skmsg_bytes, dist_opt) =
-            signal.encrypt_group_message(to_jid, me_jid, &padded_plain)?;
+            signal.encrypt_group_message(&normalized_to, me_jid, &padded_plain)?;
 
-        let key = format!("{}::{}", to_jid, me_jid);
+        let key = format!("{}::{}", normalized_to, me_jid);
         if let Some(rec) = signal.sender_keys.get(&key) {
             store.save_sender_key(&key, rec)?;
         }
@@ -126,7 +147,7 @@ pub async fn send_encrypted_proto_message(
                 let dist_proto = wa_proto::Message {
                     sender_key_distribution_message: Some(
                         wa_proto::SenderKeyDistributionMessage {
-                            group_id: to_jid.to_string(),
+                            group_id: normalized_to.clone(),
                             axolotl_sender_key_distribution_message: dist_bytes,
                         },
                     ),
@@ -184,7 +205,7 @@ pub async fn send_encrypted_proto_message(
             content: Some(NodeContent::Bytes(skmsg_bytes)),
         });
     } else {
-        let query_list = vec![to_jid.to_string(), me_jid.to_string()];
+        let query_list = vec![normalized_to.clone(), me_jid.to_string()];
         let all_devices = device_cache
             .get_devices_for_jids(iq, transport, &query_list)
             .await?;
@@ -196,11 +217,10 @@ pub async fn send_encrypted_proto_message(
 
         fetch_and_init_sessions_batch(iq, transport, signal, store, &target_devices).await?;
 
-        let base_target = DeviceCache::normalize_base_jid(to_jid);
         let dsm_proto = wa_proto::Message {
             device_sent_message: Some(wa_proto::DeviceSentMessage {
-                destination_jid: base_target.clone(),
-                message: Some(proto_msg.clone()),
+                destination_jid: normalized_to.clone(),
+                message: Some(Box::new(proto_msg.clone())),
                 phash: String::new(),
             }),
             ..Default::default()
@@ -210,7 +230,7 @@ pub async fn send_encrypted_proto_message(
         let mut to_nodes = Vec::with_capacity(target_devices.len());
 
         for dev_jid in target_devices {
-            let is_own_companion = DeviceCache::normalize_base_jid(&dev_jid) != base_target;
+            let is_own_companion = !DeviceCache::same_user(&dev_jid, &normalized_to);
             let payload_to_enc = if is_own_companion {
                 &dsm_padded
             } else {
@@ -294,7 +314,43 @@ pub async fn send_receipt_ack(
     transport.send_encrypted(&buf).await
 }
 
-pub fn unwrap_and_unpad_proto(raw: &[u8]) -> Result<wa_proto::Message, String> {
+pub async fn send_stanza_ack(
+    transport: &NoiseTransport,
+    node: &BinaryNode,
+) -> Result<(), String> {
+    let to = match node.attrs.get("from") {
+        Some(f) => f.clone(),
+        None => return Ok(()),
+    };
+    let id = match node.attrs.get("id") {
+        Some(i) => i.clone(),
+        None => return Ok(()),
+    };
+
+    let mut attrs = HashMap::new();
+    attrs.insert("to".into(), to);
+    attrs.insert("id".into(), id);
+    attrs.insert("class".into(), node.tag.clone());
+
+    if let Some(t) = node.attrs.get("type") {
+        attrs.insert("type".into(), t.clone());
+    }
+    if let Some(p) = node.attrs.get("participant") {
+        attrs.insert("participant".into(), p.clone());
+    }
+
+    let ack_node = BinaryNode {
+        tag: "ack".into(),
+        attrs,
+        content: None,
+    };
+
+    let mut buf = BytesMut::with_capacity(256);
+    encode_node(&ack_node, &mut buf);
+    transport.send_encrypted(&buf).await
+}
+
+pub fn unwrap_and_unpad_proto(raw: &[u8]) -> Result<(wa_proto::Message, Option<String>), String> {
     if raw.is_empty() {
         return Err("Payload vacío".into());
     }
@@ -305,7 +361,12 @@ pub fn unwrap_and_unpad_proto(raw: &[u8]) -> Result<wa_proto::Message, String> {
         raw.len()
     };
     let mut msg = wa_proto::Message::decode(&raw[..end]).map_err(|e| e.to_string())?;
+    let mut dsm_destination = None;
+
     if let Some(dsm) = msg.device_sent_message {
+        if !dsm.destination_jid.is_empty() {
+            dsm_destination = Some(dsm.destination_jid);
+        }
         if let Some(inner) = dsm.message {
             msg = *inner;
         }
@@ -319,5 +380,5 @@ pub fn unwrap_and_unpad_proto(raw: &[u8]) -> Result<wa_proto::Message, String> {
             msg = *inner;
         }
     }
-    Ok(msg)
+    Ok((msg, dsm_destination))
 }
