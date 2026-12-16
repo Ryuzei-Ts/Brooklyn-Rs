@@ -225,8 +225,9 @@ fn process_record(
     }
 
     let cipher = Aes256CbcDec::new_from_slices(val_enc_key, iv).ok()?;
-    let plain = cipher.decrypt_padded_vec_mut::<Pkcs7>(ciphertext).ok()?;
-    let action_data = wa_proto::SyncActionData::decode(&plain[..]).ok()?;
+    let mut buf = ciphertext.to_vec();
+    let plain = cipher.decrypt_padded_mut::<Pkcs7>(&mut buf).ok()?;
+    let action_data = wa_proto::SyncActionData::decode(plain).ok()?;
 
     let index_str = String::from_utf8_lossy(&action_data.index).to_string();
     let index_arr: Vec<String> = serde_json::from_str(&index_str).unwrap_or_default();
