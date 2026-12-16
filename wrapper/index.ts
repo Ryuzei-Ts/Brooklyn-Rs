@@ -1,33 +1,112 @@
 import { EventEmitter } from 'events';
+import qrcode from 'qrcode-terminal';
 import { BrooklynClient } from '../index.js';
 
-export interface BrooklynOptions {
-  sessionId: string;
-  proxyUrl?: string;
-  autoRejectCalls?: boolean;
+export type BrowserTuple = [string, string, string];
+export type WAVersion = [number, number, number];
+
+export const Browsers = {
+  ubuntu: (browser = 'Chrome'): BrowserTuple => ['Ubuntu', browser, '22.04.4'],
+  macOS: (browser = 'Desktop'): BrowserTuple => ['Mac OS', browser, '14.4.1'],
+  windows: (browser = 'Edge'): BrowserTuple => ['Windows', browser, '10.0.22631'],
+  baileys: (browser = 'Chrome'): BrowserTuple => ['Baileys', browser, '6.5.0'],
+  appropriate: (browser = 'Chrome'): BrowserTuple => {
+    const map: Record<string, string> = {
+      darwin: 'Mac OS',
+      win32: 'Windows',
+      linux: 'Ubuntu',
+      android: 'Android',
+    };
+    return [map[process.platform] || 'Ubuntu', browser, '128.0.0'];
+  },
+};
+
+export enum DisconnectReason {
+  connectionClosed = 428,
+  connectionLost = 408,
+  connectionReplaced = 440,
+  timedOut = 408,
+  loggedOut = 401,
+  badSession = 500,
+  restartRequired = 515,
+  multideviceMismatch = 411,
 }
 
-export function makeBrooklynSocket(options: BrooklynOptions) {
-  const ev = new EventEmitter();
-  const native = new BrooklynClient(
-    options.sessionId,
-    options.proxyUrl ?? null,
-    options.autoRejectCalls ?? true
-  );
+export interface WASocketConfig {
+  sessionId?: string;
+  auth?: string;
+  pushName?: string;
+  browser?: BrowserTuple;
+  version?: WAVersion;
+  printQRInTerminal?: boolean;
+  pairingNumber?: string;
+  markOnlineOnConnect?: boolean;
+  syncFullHistory?: boolean;
+  autoRejectCalls?: boolean;
+  defaultQueryTimeoutMs?: number;
+  proxyUrl?: string;
+  countryCode?: string;
+  language?: string;
+}
 
-  native.connect((err: Error | null, rawJson: string) => {
+export function makeWASocket(config: WASocketConfig = {}) {
+  const ev = new EventEmitter();
+  const sessionName = config.sessionId ?? config.auth ?? 'brooklyn-session';
+
+  const native = new BrooklynClient({
+    sessionName,
+    pushName: config.pushName,
+    proxyUrl: config.proxyUrl,
+    autoRejectCalls: config.autoRejectCalls ?? true,
+    browser: config.browser ?? Browsers.macOS('Desktop'),
+    version: config.version ?? [2, 3000, 1015901307],
+    syncFullHistory: config.syncFullHistory ?? false,
+    markOnlineOnConnect: config.markOnlineOnConnect ?? true,
+    defaultQueryTimeoutMs: config.defaultQueryTimeoutMs ?? 15000,
+    countryCode: config.countryCode ?? 'MX',
+    language: config.language ?? 'es',
+  });
+
+  let pairingRequested = false;
+
+  native.connect(async (err: Error | null, rawJson: string) => {
     if (err) {
       ev.emit('connection.update', { connection: 'close', lastDisconnect: err });
       return;
     }
+
     const parsed = JSON.parse(rawJson);
     const { event, ...data } = parsed;
+
+    if (event === 'connection.update') {
+      if (data.qr) {
+        if (config.pairingNumber && !pairingRequested) {
+          pairingRequested = true;
+          try {
+            const cleanPhone = config.pairingNumber.replace(/\D/g, '');
+            const code = await native.requestPairingCode(cleanPhone);
+            ev.emit('connection.update', { ...data, pairingCode: code });
+          } catch (e) {
+            ev.emit('connection.update', { connection: 'close', lastDisconnect: e });
+          }
+        } else if (config.printQRInTerminal) {
+          qrcode.generate(data.qr, { small: true });
+        }
+      }
+
+      if (data.connection === 'open' && config.syncFullHistory) {
+        native.syncAppState('critical_block').catch(() => {});
+        native.syncAppState('regular_high').catch(() => {});
+      }
+    }
+
     ev.emit(event, data);
   });
 
   return {
     ev,
     native,
+    ws: native,
     setAutoRejectCalls: (enabled: boolean) => native.setAutoRejectCalls(enabled),
     syncAppState: async (
       collection:
@@ -37,7 +116,8 @@ export function makeBrooklynSocket(options: BrooklynOptions) {
         | 'regular_low'
         | 'regular'
     ) => JSON.parse(await native.syncAppState(collection)),
-    requestPairingCode: (phone: string) => native.requestPairingCode(phone),
+    requestPairingCode: (phone: string) =>
+      native.requestPairingCode(phone.replace(/\D/g, '')),
     sendPresenceUpdate: (type: string, jid: string) => native.sendPresenceUpdate(jid, type),
     readMessages: (keys: Array<{ remoteJid: string; id: string; participant?: string }>) =>
       Promise.all(keys.map((k) => native.markRead(k.remoteJid, k.id, k.participant ?? null))),
@@ -80,7 +160,7 @@ export function makeBrooklynSocket(options: BrooklynOptions) {
     removeProfilePicture: (jid?: string | null) =>
       native.removeProfilePicture(jid ?? null),
     updateProfileStatus: (status: string) => native.updateProfileStatus(status),
-    onWhatsApp: async (phone: string) => JSON.parse(await native.onWhatsApp(phone)),
+    onWhatsApp: async (phone: string) => JSON.parse(await native.onWhatsapp(phone)),
     downloadMediaMessage: (msg: { url: string; mediaKey: string; type: string }) =>
       native.downloadMedia(msg.url, msg.mediaKey, msg.type),
     sendMessage: async (jid: string, content: any, options: any = {}) => {
@@ -238,3 +318,6 @@ export function makeBrooklynSocket(options: BrooklynOptions) {
     logout: () => native.logout(),
   };
 }
+
+export const makeBrooklynSocket = makeWASocket;
+export default makeWASocket;
