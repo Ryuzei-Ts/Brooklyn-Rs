@@ -18,9 +18,26 @@ impl DeviceCache {
     }
 
     pub fn normalize_base_jid(jid: &str) -> String {
-        let (user_part, server) = jid.split_once('@').unwrap_or((jid, "s.whatsapp.net"));
+        let (user_part, raw_server) = jid.split_once('@').unwrap_or((jid, "s.whatsapp.net"));
         let base_user = user_part.split(':').next().unwrap_or(user_part);
+        let server = match raw_server {
+            "c.us" | "hosted" => "s.whatsapp.net",
+            "hosted.lid" => "lid",
+            other => other,
+        };
         format!("{}@{}", base_user, server)
+    }
+
+    pub fn is_lid(jid: &str) -> bool {
+        let (_, raw_server) = jid.split_once('@').unwrap_or((jid, ""));
+        raw_server == "lid" || raw_server == "hosted.lid"
+    }
+
+    pub fn same_user(jid_a: &str, jid_b: &str) -> bool {
+        if jid_a.is_empty() || jid_b.is_empty() {
+            return false;
+        }
+        Self::normalize_base_jid(jid_a) == Self::normalize_base_jid(jid_b)
     }
 
     pub fn invalidate(&self, jid: &str) {
@@ -40,6 +57,10 @@ impl DeviceCache {
 
         for jid in jids {
             let base = Self::normalize_base_jid(jid);
+            let (_, server) = base.split_once('@').unwrap_or((&base, "s.whatsapp.net"));
+            if server != "s.whatsapp.net" && server != "lid" {
+                continue;
+            }
             if let Some(entry) = self.entries.get(&base) {
                 if now.duration_since(entry.1) < Duration::from_secs(300) {
                     resolved.extend(entry.0.clone());
@@ -139,21 +160,28 @@ impl DeviceCache {
                                                     {
                                                         for d in devs {
                                                             if d.tag == "device" {
-                                                                let id = d
-                                                                    .attrs
-                                                                    .get("id")
-                                                                    .map(|s| s.as_str())
-                                                                    .unwrap_or("0");
-                                                                if id == "0" {
-                                                                    dev_jids.push(format!(
-                                                                        "{}@{}",
-                                                                        user_num, server
-                                                                    ));
+                                                                if let Some(explicit_jid) =
+                                                                    d.attrs.get("jid")
+                                                                {
+                                                                    dev_jids
+                                                                        .push(explicit_jid.clone());
                                                                 } else {
-                                                                    dev_jids.push(format!(
-                                                                        "{}:{}@{}",
-                                                                        user_num, id, server
-                                                                    ));
+                                                                    let id = d
+                                                                        .attrs
+                                                                        .get("id")
+                                                                        .map(|s| s.as_str())
+                                                                        .unwrap_or("0");
+                                                                    if id == "0" {
+                                                                        dev_jids.push(format!(
+                                                                            "{}@{}",
+                                                                            user_num, server
+                                                                        ));
+                                                                    } else {
+                                                                        dev_jids.push(format!(
+                                                                            "{}:{}@{}",
+                                                                            user_num, id, server
+                                                                        ));
+                                                                    }
                                                                 }
                                                             }
                                                         }
