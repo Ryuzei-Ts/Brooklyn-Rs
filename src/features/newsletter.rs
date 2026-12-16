@@ -84,7 +84,10 @@ pub async fn newsletter_send_text(
 
     let mut buf = bytes::BytesMut::new();
     crate::socket::frame::encode_node(&node, &mut buf);
-    transport.send_encrypted(&buf).await?;
+    transport
+        .send_encrypted(&buf)
+        .await
+        .map_err(|e| e.to_string())?;
 
     Ok(msg_id)
 }
@@ -116,7 +119,10 @@ pub async fn newsletter_react(
 
     let mut buf = bytes::BytesMut::new();
     crate::socket::frame::encode_node(&node, &mut buf);
-    transport.send_encrypted(&buf).await
+    transport
+        .send_encrypted(&buf)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 pub async fn newsletter_fetch_messages(
