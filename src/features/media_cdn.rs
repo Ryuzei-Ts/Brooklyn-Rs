@@ -1,4 +1,5 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use rand::RngCore;
 use reqwest::Client;
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -108,7 +109,9 @@ impl MediaCdnClient {
     ) -> Result<(String, String, [u8; 32], [u8; 32], [u8; 32], u64), String> {
         let conn = self.get_media_conn(iq, transport).await?;
         let file_len = raw_bytes.len() as u64;
-        let enc = encrypt_media(raw_bytes, media_type_clone(&media_type));
+        let mut media_key = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut media_key);
+        let enc = encrypt_media(raw_bytes, &media_key, media_type_clone(&media_type))?;
 
         let path_segment = match media_type {
             MediaType::Image => "image",
