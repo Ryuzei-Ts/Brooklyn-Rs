@@ -51,7 +51,7 @@ impl IqManager {
         encode_node(&node, &mut buf);
         if let Err(e) = transport.send_encrypted(&buf).await {
             self.pending.remove(&id);
-            return Err(e);
+            return Err(e.to_string());
         }
 
         match timeout(Duration::from_secs(timeout_secs), rx).await {
