@@ -196,9 +196,9 @@ impl ConnectionSupervisor {
                                 if cursor.remaining() < frame_len {
                                     break;
                                 }
-                                let payload_bytes = cursor.copy_to_bytes(frame_len);
+                                let mut payload_bytes = cursor.copy_to_bytes(frame_len);
                                 consumed += 3 + frame_len;
-                                if let Ok(node) = decode_node(&payload_bytes) {
+                                if let Ok(node) = decode_node(&mut payload_bytes) {
                                     on_node(node);
                                 }
                             }
