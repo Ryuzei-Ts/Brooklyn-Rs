@@ -93,6 +93,10 @@ message MessageKey {
   string participant = 4;
 }
 
+message MessageContextInfo {
+  bytes messageSecret = 3;
+}
+
 message ContextInfo {
   string stanzaId = 1;
   string participant = 2;
@@ -224,6 +228,24 @@ message HistorySyncNotification {
   uint32 chunkOrder = 7;
 }
 
+message AppStateSyncKeyId {
+  bytes keyId = 1;
+}
+
+message AppStateSyncKeyData {
+  bytes keyData = 1;
+  int64 timestamp = 2;
+}
+
+message AppStateSyncKey {
+  AppStateSyncKeyId keyId = 1;
+  AppStateSyncKeyData keyData = 2;
+}
+
+message AppStateSyncKeyShare {
+  repeated AppStateSyncKey keys = 1;
+}
+
 message ProtocolMessage {
   enum Type {
     REVOKE = 0;
@@ -238,6 +260,7 @@ message ProtocolMessage {
   Type type = 2;
   uint32 ephemeralExpiration = 4;
   HistorySyncNotification historySyncNotification = 6;
+  AppStateSyncKeyShare appStateSyncKeyShare = 7;
   Message editedMessage = 14;
   int64 timestampMs = 15;
 }
@@ -264,6 +287,21 @@ message PollCreationMessage {
   ContextInfo contextInfo = 5;
 }
 
+message PollEncValue {
+  bytes encPayload = 1;
+  bytes encIv = 2;
+}
+
+message PollVoteMessage {
+  repeated bytes selectedOptions = 1;
+}
+
+message PollUpdateMessage {
+  MessageKey pollCreationMessageKey = 1;
+  PollEncValue vote = 2;
+  int64 senderTimestampMs = 4;
+}
+
 message InteractiveResponseMessage {
   message Body {
     string text = 1;
@@ -283,6 +321,7 @@ message InteractiveMessage {
     string title = 1;
     string subtitle = 2;
     bool hasMediaAttachment = 5;
+    ImageMessage imageMessage = 6;
   }
   message Body {
     string text = 1;
@@ -299,10 +338,15 @@ message InteractiveMessage {
     string messageParamsJson = 2;
     int32 messageVersion = 3;
   }
+  message CarouselMessage {
+    repeated InteractiveMessage cards = 1;
+    int32 messageVersion = 2;
+  }
   Header header = 1;
   Body body = 2;
   Footer footer = 3;
   NativeFlowMessage nativeFlowMessage = 6;
+  CarouselMessage carouselMessage = 7;
   ContextInfo contextInfo = 15;
 }
 
@@ -323,10 +367,141 @@ message Message {
   ProtocolMessage protocolMessage = 12;
   StickerMessage stickerMessage = 26;
   DeviceSentMessage deviceSentMessage = 31;
+  MessageContextInfo messageContextInfo = 35;
   FutureProofMessage viewOnceMessage = 37;
   ReactionMessage reactionMessage = 46;
   PollCreationMessage pollCreationMessage = 49;
+  PollUpdateMessage pollUpdateMessage = 50;
   InteractiveResponseMessage interactiveResponseMessage = 52;
   FutureProofMessage viewOnceMessageV2 = 55;
   InteractiveMessage interactiveMessage = 61;
+}
+
+message WebMessageInfo {
+  MessageKey key = 1;
+  Message message = 2;
+  uint64 messageTimestamp = 3;
+  string pushName = 19;
+}
+
+message HistorySyncMsg {
+  WebMessageInfo message = 1;
+  uint64 msgOrderId = 2;
+}
+
+message Conversation {
+  string id = 1;
+  repeated HistorySyncMsg messages = 2;
+  uint32 unreadCount = 6;
+  string name = 13;
+  uint64 conversationTimestamp = 15;
+  bool archived = 16;
+  uint32 pinned = 24;
+  uint64 muteEndTime = 25;
+}
+
+message Pushname {
+  string id = 1;
+  string pushname = 2;
+}
+
+message HistorySync {
+  uint32 syncType = 1;
+  repeated Conversation conversations = 2;
+  repeated Pushname pushnames = 7;
+}
+
+message SyncdVersion {
+  uint64 version = 1;
+}
+
+message ExitCode {
+  uint64 code = 1;
+  string text = 2;
+}
+
+message SyncdIndex {
+  bytes blob = 1;
+}
+
+message SyncdValue {
+  bytes blob = 1;
+}
+
+message KeyId {
+  bytes id = 1;
+}
+
+message SyncdRecord {
+  SyncdIndex index = 1;
+  SyncdValue value = 2;
+  KeyId keyId = 3;
+}
+
+message SyncdMutation {
+  enum SyncdOperation {
+    SET = 0;
+    REMOVE = 1;
+  }
+  SyncdOperation operation = 1;
+  SyncdRecord record = 2;
+}
+
+message SyncdMutations {
+  repeated SyncdMutation mutations = 1;
+}
+
+message SyncdSnapshot {
+  SyncdVersion version = 1;
+  repeated SyncdRecord records = 2;
+  bytes mac = 3;
+  KeyId keyId = 4;
+}
+
+message SyncdPatch {
+  SyncdVersion version = 1;
+  repeated SyncdMutation mutations = 2;
+  bytes snapshotMac = 4;
+  bytes patchMac = 5;
+  KeyId keyId = 6;
+  ExitCode exitCode = 7;
+}
+
+message ContactAction {
+  string fullName = 1;
+  string firstName = 2;
+  string lidJid = 3;
+}
+
+message PinAction {
+  bool pinned = 1;
+}
+
+message ArchiveChatAction {
+  bool archived = 1;
+}
+
+message MuteAction {
+  bool muted = 1;
+  int64 muteEndTimestamp = 2;
+}
+
+message StarAction {
+  bool starred = 1;
+}
+
+message SyncActionValue {
+  int64 timestamp = 1;
+  StarAction starAction = 2;
+  ContactAction contactAction = 3;
+  MuteAction muteAction = 4;
+  PinAction pinAction = 5;
+  ArchiveChatAction archiveChatAction = 17;
+}
+
+message SyncActionData {
+  bytes index = 1;
+  SyncActionValue value = 2;
+  bytes padding = 3;
+  int32 version = 4;
 }
