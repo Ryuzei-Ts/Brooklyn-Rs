@@ -49,7 +49,6 @@ jobs:
 
       - name: Build native module
         run: |
-          cargo tree -i openssl-sys --target ${{ matrix.target }} || true
           ${{ matrix.linker_env }} cargo build --release --target ${{ matrix.target }}
           cp "target/${{ matrix.target }}/release/libbrooklyn_rs.so" "${{ matrix.node_name }}"
           npx tsc
