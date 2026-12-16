@@ -20,9 +20,6 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             node_name: brooklyn-rs.linux-arm64-gnu.node
             use_cross: true
-          - target: x86_64-unknown-linux-musl
-            node_name: brooklyn-rs.linux-x64-musl.node
-            use_cross: true
 
     runs-on: ubuntu-latest
 
@@ -32,7 +29,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler perl make gcc-aarch64-linux-gnu libc6-dev-arm64-cross musl-tools
+          sudo apt-get install -y protobuf-compiler perl make gcc-aarch64-linux-gnu libc6-dev-arm64-cross
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -73,12 +70,7 @@ jobs:
         if: matrix.use_cross == true
         run: |
           set -e
-          LINKER_ENV=""
-          if [ "${{ matrix.target }}" = "aarch64-unknown-linux-gnu" ]; then
-            LINKER_ENV="CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar"
-          elif [ "${{ matrix.target }}" = "x86_64-unknown-linux-musl" ]; then
-            LINKER_ENV="CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc CC_x86_64_unknown_linux_musl=musl-gcc"
-          fi
+          LINKER_ENV="CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar"
           if cross build --release --target ${{ matrix.target }}; then
             echo "cross build OK"
           else
