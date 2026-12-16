@@ -20,7 +20,7 @@ use features::media_cdn::MediaCdnClient;
 use features::media_meta::{extract_audio_meta, extract_image_meta};
 use features::messages_full::{
     build_context_info, now_unix, send_encrypted_proto_message, send_receipt_ack,
-    unwrap_and_unpad_proto, wrap_view_once,
+    send_stanza_ack, unwrap_and_unpad_proto, wrap_view_once,
 };
 use features::moderation::{check_number_exists, report_user_or_message, update_block_status};
 use features::multidevice::DeviceCache;
@@ -30,7 +30,9 @@ use features::newsletter::{
 };
 use features::polls_and_lists::{build_carousel_message, build_list_message, decrypt_poll_vote};
 use features::profile::{fetch_blocklist, get_profile_picture, update_profile_status};
-use features::profile_and_calls::{reject_incoming_call, set_profile_picture};
+use features::profile_and_calls::{
+    reject_incoming_call, remove_profile_picture, set_profile_picture,
+};
 use features::retry_cache::OutboundRetryCache;
 use napi::bindgen_prelude::*;
 use napi::threadsafe_function::{ErrorStrategy, ThreadsafeFunction, ThreadsafeFunctionCallMode};
@@ -62,16 +64,17 @@ pub struct BrooklynClient {
 
 fn serialize_parsed_message(
     store: &SessionStore,
-    from: &str,
+    chat_jid: &str,
     participant: Option<&str>,
     msg_id: &str,
+    from_me: bool,
     proto: &wa_proto::Message,
 ) -> serde_json::Value {
     let mut payload = serde_json::json!({
         "event": "messages.upsert",
         "key": {
-            "remoteJid": from,
-            "fromMe": false,
+            "remoteJid": chat_jid,
+            "fromMe": from_me,
             "id": msg_id,
             "participant": participant
         }
@@ -139,7 +142,7 @@ fn serialize_parsed_message(
         payload["options"] = serde_json::json!(opts.clone());
         if let Some(mctx) = &proto.message_context_info {
             if !mctx.message_secret.is_empty() {
-                let creator = participant.unwrap_or(from).to_string();
+                let creator = participant.unwrap_or(chat_jid).to_string();
                 let _ = store.save_poll_info(
                     msg_id,
                     &StoredPollInfo {
@@ -154,7 +157,7 @@ fn serialize_parsed_message(
         payload["event"] = serde_json::json!("messages.poll-vote");
         if let (Some(p_key), Some(vote)) = (&poll_upd.poll_creation_message_key, &poll_upd.vote) {
             payload["pollId"] = serde_json::json!(p_key.id);
-            let voter = participant.unwrap_or(from);
+            let voter = participant.unwrap_or(chat_jid);
             if let Some(info) = store.get_poll_info(&p_key.id) {
                 if let Ok(selected) = decrypt_poll_vote(
                     &info,
@@ -322,9 +325,10 @@ impl BrooklynClient {
 
                 tokio::spawn(async move {
                     if node.tag == "call" {
-                        if reject_flag.load(Ordering::SeqCst) {
-                            let guard = transport_slot_inner.lock().await;
-                            if let Some(nt) = guard.as_ref() {
+                        let guard = transport_slot_inner.lock().await;
+                        if let Some(nt) = guard.as_ref() {
+                            let _ = send_stanza_ack(nt, &node).await;
+                            if reject_flag.load(Ordering::SeqCst) {
                                 if let Ok(Some((from, call_id, is_video))) =
                                     reject_incoming_call(nt, &node).await
                                 {
@@ -378,6 +382,13 @@ impl BrooklynClient {
                     }
 
                     if node.tag == "notification" {
+                        {
+                            let guard = transport_slot_inner.lock().await;
+                            if let Some(nt) = guard.as_ref() {
+                                let _ = send_stanza_ack(nt, &node).await;
+                            }
+                        }
+
                         let n_type = node.attrs.get("type").cloned().unwrap_or_default();
                         let from = node.attrs.get("from").cloned().unwrap_or_default();
 
@@ -455,6 +466,7 @@ impl BrooklynClient {
                     if node.tag == "receipt" {
                         let guard = transport_slot_inner.lock().await;
                         if let Some(nt) = guard.as_ref() {
+                            let _ = send_stanza_ack(nt, &node).await;
                             let mut sig = signal_inner.lock().await;
                             if let Ok(Some((from, msg_id, count))) = retry_inner
                                 .handle_retry_and_resend(
@@ -522,6 +534,13 @@ impl BrooklynClient {
                             }
                         }
 
+                        let me_jid = creds_inner
+                            .lock()
+                            .await
+                            .me_jid
+                            .clone()
+                            .unwrap_or_default();
+
                         if let Some(NodeContent::Children(children)) = &node.content {
                             for child in children {
                                 if child.tag == "enc" {
@@ -551,7 +570,9 @@ impl BrooklynClient {
                                         };
 
                                         if let Ok(plain) = dec_res {
-                                            if let Ok(proto) = unwrap_and_unpad_proto(&plain) {
+                                            if let Ok((proto, dsm_dest)) =
+                                                unwrap_and_unpad_proto(&plain)
+                                            {
                                                 if let Some(sk_dist) =
                                                     &proto.sender_key_distribution_message
                                                 {
@@ -605,11 +626,17 @@ impl BrooklynClient {
                                                     }
                                                 }
 
+                                                let from_me = dsm_dest.is_some()
+                                                    || DeviceCache::same_user(&sender, &me_jid);
+                                                let chat_jid =
+                                                    dsm_dest.unwrap_or_else(|| from.clone());
+
                                                 let json_ev = serialize_parsed_message(
                                                     &store_inner,
-                                                    &from,
+                                                    &chat_jid,
                                                     participant.as_deref(),
                                                     &msg_id,
+                                                    from_me,
                                                     &proto,
                                                 );
                                                 tsfn_inner.call(
@@ -713,6 +740,7 @@ impl BrooklynClient {
         is_forwarded: Option<bool>,
         expiration: Option<u32>,
         status_jid_list: Option<Vec<String>>,
+        quoted_text: Option<String>,
     ) -> Result<String> {
         let nt = self.with_transport().await?;
         let me = self.my_jid().await?;
@@ -721,6 +749,7 @@ impl BrooklynClient {
         let ctx = build_context_info(
             quoted_id,
             quoted_participant,
+            quoted_text,
             mentions,
             is_forwarded.unwrap_or(false),
             expiration,
@@ -1417,13 +1446,22 @@ impl BrooklynClient {
     #[napi]
     pub async fn update_profile_picture(
         &self,
-        jpeg_data: Buffer,
+        image_data: Buffer,
         target_jid: Option<String>,
     ) -> Result<String> {
         let nt = self.with_transport().await?;
-        set_profile_picture(&self.iq, &nt, target_jid.as_deref(), jpeg_data.to_vec())
+        set_profile_picture(&self.iq, &nt, target_jid.as_deref(), image_data.to_vec())
             .await
             .map_err(Error::from_reason)
+    }
+
+    #[napi]
+    pub async fn remove_profile_picture(&self, target_jid: Option<String>) -> Result<bool> {
+        let nt = self.with_transport().await?;
+        remove_profile_picture(&self.iq, &nt, target_jid.as_deref())
+            .await
+            .map_err(Error::from_reason)?;
+        Ok(true)
     }
 
     #[napi]
