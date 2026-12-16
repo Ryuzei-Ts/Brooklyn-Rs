@@ -7,6 +7,7 @@ pub mod store;
 use auth::linking::{handle_pair_device_sign, replenish_pre_keys_if_needed, upload_pre_keys};
 use auth::pairing::{encode_qr_payload, generate_pairing_code_request};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+use bytes::BytesMut;
 use crypto::media_crypto::MediaType;
 use crypto::signal::SignalProtocolStore;
 use features::app_state_sync::{process_history_sync_notification, sync_app_state_collection};
@@ -38,18 +39,35 @@ use napi::bindgen_prelude::*;
 use napi::threadsafe_function::{ErrorStrategy, ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi_derive::napi;
 use rand::RngCore;
-use socket::frame::NodeContent;
+use socket::frame::{encode_node, BinaryNode, NodeContent};
 use socket::iq::IqManager;
 use socket::noise::{extract_qr_ref, wa_proto, ConnectionSupervisor, NoiseTransport};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use store::sqlite::{AuthCredentials, SessionStore, StoredPollInfo};
 use tokio::sync::Mutex;
 
+#[napi(object)]
+#[derive(Clone, Debug)]
+pub struct BrooklynConfig {
+    pub session_name: String,
+    pub push_name: Option<String>,
+    pub proxy_url: Option<String>,
+    pub auto_reject_calls: Option<bool>,
+    pub browser: Option<Vec<String>>,
+    pub version: Option<Vec<u32>>,
+    pub sync_full_history: Option<bool>,
+    pub mark_online_on_connect: Option<bool>,
+    pub default_query_timeout_ms: Option<u32>,
+    pub country_code: Option<String>,
+    pub language: Option<String>,
+}
+
 #[napi]
 pub struct BrooklynClient {
-    session_name: String,
-    proxy_url: Option<String>,
+    config: BrooklynConfig,
+    query_timeout_secs: u64,
     auto_reject_calls: Arc<AtomicBool>,
     supervisor: Arc<ConnectionSupervisor>,
     iq: Arc<IqManager>,
@@ -205,22 +223,21 @@ fn serialize_parsed_message(
 #[napi]
 impl BrooklynClient {
     #[napi(constructor)]
-    pub fn new(
-        session_name: String,
-        proxy_url: Option<String>,
-        auto_reject_calls: Option<bool>,
-    ) -> Result<Self> {
-        let db_path = format!("{}.db", session_name);
+    pub fn new(config: BrooklynConfig) -> Result<Self> {
+        let db_path = format!("{}.db", config.session_name);
         let store = SessionStore::new(&db_path).map_err(Error::from_reason)?;
         let creds = store.load_or_create_creds().map_err(Error::from_reason)?;
         let signal = store
             .load_signal_store(&creds)
             .map_err(Error::from_reason)?;
 
+        let timeout_secs = (config.default_query_timeout_ms.unwrap_or(15000) / 1000).max(1) as u64;
+        let auto_reject = config.auto_reject_calls.unwrap_or(true);
+
         Ok(Self {
-            session_name,
-            proxy_url,
-            auto_reject_calls: Arc::new(AtomicBool::new(auto_reject_calls.unwrap_or(true))),
+            config,
+            query_timeout_secs: timeout_secs,
+            auto_reject_calls: Arc::new(AtomicBool::new(auto_reject)),
             supervisor: Arc::new(ConnectionSupervisor::new()),
             iq: Arc::new(IqManager::new()),
             store: Arc::new(store),
@@ -252,25 +269,49 @@ impl BrooklynClient {
             .and_then(|n| n.parse::<u64>().ok())
             .unwrap_or(0);
 
+        let browser = self.config.browser.clone().unwrap_or_else(|| {
+            vec![
+                "Brooklyn-Rs".into(),
+                "Chrome".into(),
+                "128.0.0".into(),
+            ]
+        });
+        let manufacturer = browser.first().cloned().unwrap_or_else(|| "Brooklyn-Rs".into());
+        let device = browser.get(1).cloned().unwrap_or_else(|| "Chrome".into());
+        let os_version = browser.get(2).cloned().unwrap_or_else(|| "128.0.0".into());
+
+        let ver = self.config.version.clone().unwrap_or_else(|| vec![2, 3000, 1015901307]);
+        let v_primary = ver.first().copied().unwrap_or(2);
+        let v_secondary = ver.get(1).copied().unwrap_or(3000);
+        let v_tertiary = ver.get(2).copied().unwrap_or(1015901307);
+
+        let push_name = self
+            .config
+            .push_name
+            .clone()
+            .unwrap_or_else(|| self.config.session_name.clone());
+        let lang = self.config.language.clone().unwrap_or_else(|| "es".into());
+        let country = self.config.country_code.clone().unwrap_or_else(|| "MX".into());
+
         let payload = wa_proto::ClientPayload {
             username,
             passive: is_registered,
-            push_name: self.session_name.clone(),
+            push_name,
             connect_type: 1,
             connect_reason: 1,
             user_agent: Some(wa_proto::client_payload::UserAgent {
                 platform: 14,
                 app_version: Some(wa_proto::client_payload::user_agent::AppVersion {
-                    primary: 2,
-                    secondary: 2413,
-                    tertiary: 51,
+                    primary: v_primary,
+                    secondary: v_secondary,
+                    tertiary: v_tertiary,
                 }),
-                os_version: "0.1".into(),
-                manufacturer: "".into(),
-                device: "Desktop".into(),
+                os_version,
+                manufacturer,
+                device,
                 release_channel: "RELEASE".into(),
-                locale_language_iso6391: "es".into(),
-                locale_country_iso31661_alpha2: "MX".into(),
+                locale_language_iso6391: lang,
+                locale_country_iso31661_alpha2: country,
                 ..Default::default()
             }),
             web_info: Some(wa_proto::client_payload::WebInfo {
@@ -295,7 +336,7 @@ impl BrooklynClient {
         let mut status_rx = self.supervisor.start_loop(
             creds_snapshot.clone(),
             payload,
-            self.proxy_url.clone(),
+            self.config.proxy_url.clone(),
             move |node| {
                 if iq_clone.resolve(node.clone()) {
                     return;
@@ -658,21 +699,36 @@ impl BrooklynClient {
         let iq_status = self.iq.clone();
         let signal_status = self.signal.clone();
         let store_status = self.store.clone();
+        let mark_online = self.config.mark_online_on_connect.unwrap_or(true);
 
         tokio::spawn(async move {
             while let Some(st) = status_rx.recv().await {
-                if st == "open" && is_registered {
+                if st == "open" {
                     let guard = transport_status.lock().await;
                     if let Some(nt) = guard.as_ref() {
-                        let mut sig = signal_status.lock().await;
-                        let _ = replenish_pre_keys_if_needed(
-                            &iq_status,
-                            nt,
-                            &mut sig,
-                            &store_status,
-                            false,
-                        )
-                        .await;
+                        if mark_online {
+                            let mut attrs = HashMap::new();
+                            attrs.insert("type".into(), "available".into());
+                            let pres_node = BinaryNode {
+                                tag: "presence".into(),
+                                attrs,
+                                content: None,
+                            };
+                            let mut buf = BytesMut::with_capacity(64);
+                            encode_node(&pres_node, &mut buf);
+                            let _ = nt.send_encrypted(&buf).await;
+                        }
+                        if is_registered {
+                            let mut sig = signal_status.lock().await;
+                            let _ = replenish_pre_keys_if_needed(
+                                &iq_status,
+                                nt,
+                                &mut sig,
+                                &store_status,
+                                false,
+                            )
+                            .await;
+                        }
                     }
                 }
                 tsfn.call(
@@ -723,7 +779,7 @@ impl BrooklynClient {
             generate_pairing_code_request(&phone_number, &creds).map_err(Error::from_reason)?;
         let nt = self.with_transport().await?;
         self.iq
-            .query(&nt, node, 15)
+            .query(&nt, node, self.query_timeout_secs)
             .await
             .map_err(Error::from_reason)?;
         Ok(code)
