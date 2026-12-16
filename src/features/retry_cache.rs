@@ -155,7 +155,10 @@ impl OutboundRetryCache {
 
             let mut buf = BytesMut::with_capacity(1024);
             encode_node(&node, &mut buf);
-            transport.send_encrypted(&buf).await?;
+            transport
+                .send_encrypted(&buf)
+                .await
+                .map_err(|e| e.to_string())?;
         }
 
         Ok(Some((from, msg_id, retry_count)))
