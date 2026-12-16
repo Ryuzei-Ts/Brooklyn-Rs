@@ -3,4 +3,7 @@ pub mod interactive;
 pub mod media_cdn;
 pub mod messages_full;
 pub mod moderation;
+pub mod multidevice;
 pub mod newsletter;
+pub mod profile;
+pub mod sync_and_retry;
