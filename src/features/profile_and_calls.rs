@@ -145,7 +145,10 @@ pub async fn reject_incoming_call(
 
     let mut buf = BytesMut::with_capacity(256);
     encode_node(&reject_node, &mut buf);
-    transport.send_encrypted(&buf).await?;
+    transport
+        .send_encrypted(&buf)
+        .await
+        .map_err(|e| e.to_string())?;
 
     Ok(Some((from, call_id, is_video)))
 }
