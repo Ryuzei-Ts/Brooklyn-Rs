@@ -22,7 +22,7 @@ jobs:
             linker_env: "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar"
           - target: x86_64-unknown-linux-musl
             node_name: brooklyn-rs.linux-x64-musl.node
-            linker_env: "CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc"
+            linker_env: "CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc CC_x86_64_unknown_linux_musl=musl-gcc"
 
     runs-on: ubuntu-latest
 
@@ -32,7 +32,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler gcc-aarch64-linux-gnu libc6-dev-arm64-cross musl-tools
+          sudo apt-get install -y protobuf-compiler gcc-aarch64-linux-gnu libc6-dev-arm64-cross musl-tools perl make
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -49,6 +49,7 @@ jobs:
 
       - name: Build native module
         run: |
+          cargo tree -i openssl-sys --target ${{ matrix.target }} || true
           ${{ matrix.linker_env }} cargo build --release --target ${{ matrix.target }}
           cp "target/${{ matrix.target }}/release/libbrooklyn_rs.so" "${{ matrix.node_name }}"
           npx tsc
