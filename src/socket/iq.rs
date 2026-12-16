@@ -1,29 +1,35 @@
+use bytes::BytesMut;
+use dashmap::DashMap;
 use rand::RngCore;
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{oneshot, Mutex};
+use tokio::sync::oneshot;
 use tokio::time::timeout;
 
 use super::frame::{encode_node, BinaryNode};
 use super::noise::NoiseTransport;
-use bytes::BytesMut;
 
 pub struct IqManager {
-    pending: Arc<Mutex<HashMap<String, oneshot::Sender<BinaryNode>>>>,
+    pending: Arc<DashMap<String, oneshot::Sender<BinaryNode>>>,
 }
 
 impl IqManager {
     pub fn new() -> Self {
         Self {
-            pending: Arc::new(Mutex::new(HashMap::new())),
+            pending: Arc::new(DashMap::new()),
         }
     }
 
     pub fn generate_id() -> String {
         let mut bytes = [0u8; 8];
         rand::thread_rng().fill_bytes(&mut bytes);
-        format!("brk-{}", bytes.iter().map(|b| format!("{:02x}", b)).collect::<String>())
+        format!(
+            "BRK{}",
+            bytes
+                .iter()
+                .map(|b| format!("{:02X}", b))
+                .collect::<String>()
+        )
     }
 
     pub async fn query(
@@ -39,31 +45,29 @@ impl IqManager {
             .clone();
 
         let (tx, rx) = oneshot::channel();
-        {
-            let mut map = self.pending.lock().await;
-            map.insert(id.clone(), tx);
-        }
+        self.pending.insert(id.clone(), tx);
 
-        let mut buf = BytesMut::new();
+        let mut buf = BytesMut::with_capacity(512);
         encode_node(&node, &mut buf);
-        transport.send_encrypted(&buf).await?;
+        if let Err(e) = transport.send_encrypted(&buf).await {
+            self.pending.remove(&id);
+            return Err(e);
+        }
 
         match timeout(Duration::from_secs(timeout_secs), rx).await {
             Ok(Ok(response)) => Ok(response),
             Ok(Err(_)) => Err("Canal IQ cerrado".into()),
             Err(_) => {
-                let mut map = self.pending.lock().await;
-                map.remove(&id);
-                Err("Timeout esperando respuesta IQ".into())
+                self.pending.remove(&id);
+                Err("Timeout IQ".into())
             }
         }
     }
 
-    pub async fn resolve(&self, node: BinaryNode) -> bool {
+    pub fn resolve(&self, node: BinaryNode) -> bool {
         if node.tag == "iq" {
             if let Some(id) = node.attrs.get("id") {
-                let mut map = self.pending.lock().await;
-                if let Some(tx) = map.remove(id) {
+                if let Some((_, tx)) = self.pending.remove(id) {
                     let _ = tx.send(node);
                     return true;
                 }
