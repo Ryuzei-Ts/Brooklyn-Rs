@@ -1,5 +1,7 @@
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use flate2::read::ZlibDecoder;
 use std::collections::HashMap;
+use std::io::Read;
 
 #[derive(Debug, Clone)]
 pub struct BinaryNode {
@@ -73,6 +75,13 @@ const DOUBLE_BYTE_TOKENS: &[&[&str]] = &[
 ];
 
 pub fn encode_node(node: &BinaryNode, buf: &mut BytesMut) {
+    if buf.is_empty() {
+        buf.put_u8(0);
+    }
+    encode_node_inner(node, buf);
+}
+
+fn encode_node_inner(node: &BinaryNode, buf: &mut BytesMut) {
     let list_size = 1 + (node.attrs.len() * 2) + if node.content.is_some() { 1 } else { 0 };
     write_list_start(list_size, buf);
     write_string(&node.tag, buf);
@@ -89,7 +98,7 @@ pub fn encode_node(node: &BinaryNode, buf: &mut BytesMut) {
             NodeContent::Children(children) => {
                 write_list_start(children.len(), buf);
                 for child in children {
-                    encode_node(child, buf);
+                    encode_node_inner(child, buf);
                 }
             }
         }
@@ -206,6 +215,26 @@ fn write_bytes(data: &[u8], buf: &mut BytesMut) {
 }
 
 pub fn decode_node(buf: &mut Bytes) -> Result<BinaryNode, String> {
+    if !buf.has_remaining() {
+        return Err("Buffer vacío".into());
+    }
+
+    let flags = buf.get_u8();
+    if (flags & 0x02) != 0 {
+        let compressed = buf.copy_to_bytes(buf.remaining());
+        let mut decoder = ZlibDecoder::new(compressed.as_ref());
+        let mut decompressed = Vec::new();
+        decoder
+            .read_to_end(&mut decompressed)
+            .map_err(|e| format!("Error descomprimiendo zlib: {e}"))?;
+        let mut decomp_buf = Bytes::from(decompressed);
+        decode_node_inner(&mut decomp_buf)
+    } else {
+        decode_node_inner(buf)
+    }
+}
+
+fn decode_node_inner(buf: &mut Bytes) -> Result<BinaryNode, String> {
     let list_size = read_list_size(buf)?;
     if list_size == 0 {
         return Err("Lista vacía".into());
@@ -235,7 +264,7 @@ pub fn decode_node(buf: &mut Bytes) -> Result<BinaryNode, String> {
                 };
                 let mut children = Vec::with_capacity(len);
                 for _ in 0..len {
-                    children.push(decode_node(buf)?);
+                    children.push(decode_node_inner(buf)?);
                 }
                 Some(NodeContent::Children(children))
             }
