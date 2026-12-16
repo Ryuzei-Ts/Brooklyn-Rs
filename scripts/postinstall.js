@@ -10,26 +10,10 @@ function hasAnyNodeBinary() {
   return readdirSync(root).some((f) => f.endsWith('.node'));
 }
 
-function isMusl() {
-  try {
-    if (process.report && typeof process.report.getReport === 'function') {
-      return !process.report.getReport().header.glibcVersionRuntime;
-    }
-    const lddPath = execSync('which ldd').toString().trim();
-    return readFileSync(lddPath, 'utf8').includes('musl');
-  } catch {
-    return false;
-  }
-}
-
 function getBinaryFilename() {
   const { platform, arch } = process;
-  if (platform === 'linux' && arch === 'x64') {
-    return isMusl() ? 'brooklyn-rs.linux-x64-musl.node' : 'brooklyn-rs.linux-x64-gnu.node';
-  }
-  if (platform === 'linux' && arch === 'arm64') {
-    return isMusl() ? 'brooklyn-rs.linux-arm64-musl.node' : 'brooklyn-rs.linux-arm64-gnu.node';
-  }
+  if (platform === 'linux' && arch === 'x64') return 'brooklyn-rs.linux-x64-gnu.node';
+  if (platform === 'linux' && arch === 'arm64') return 'brooklyn-rs.linux-arm64-gnu.node';
   if (platform === 'win32' && arch === 'x64') return 'brooklyn-rs.win32-x64-msvc.node';
   if (platform === 'win32' && arch === 'arm64') return 'brooklyn-rs.win32-arm64-msvc.node';
   if (platform === 'darwin' && arch === 'arm64') return 'brooklyn-rs.darwin-arm64.node';
