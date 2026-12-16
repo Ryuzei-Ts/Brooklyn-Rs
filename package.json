@@ -12,6 +12,7 @@
   "scripts": {
     "build": "napi build --platform --release && tsc",
     "build:debug": "napi build --platform && tsc",
+    "build:ts": "tsc",
     "postinstall": "node scripts/postinstall.js",
     "start": "node bot.js"
   },
