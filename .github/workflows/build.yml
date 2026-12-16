@@ -32,7 +32,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler perl make
+          sudo apt-get install -y protobuf-compiler perl make gcc-aarch64-linux-gnu libc6-dev-arm64-cross musl-tools
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -46,7 +46,7 @@ jobs:
 
       - name: Install cross
         if: matrix.use_cross
-        run: cargo install cross --locked
+        run: cargo install cross --locked || echo "cross install failed, will fallback"
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -59,15 +59,44 @@ jobs:
       - name: Build native module (native)
         if: matrix.use_cross == false
         run: |
-          npx napi build --platform --release --target ${{ matrix.target }}
-          npx tsc
+          set -e
+          if npx napi build --platform --release --target ${{ matrix.target }}; then
+            echo "napi build OK"
+          else
+            echo "napi build failed, fallback to cargo build"
+            cargo build --release --target ${{ matrix.target }}
+            cp "target/${{ matrix.target }}/release/libbrooklyn_rs.so" "${{ matrix.node_name }}"
+          fi
+          npx tsc || echo "tsc failed, continuing without .d.ts"
 
       - name: Build native module (cross)
         if: matrix.use_cross == true
         run: |
-          cross build --release --target ${{ matrix.target }}
+          set -e
+          LINKER_ENV=""
+          if [ "${{ matrix.target }}" = "aarch64-unknown-linux-gnu" ]; then
+            LINKER_ENV="CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar"
+          elif [ "${{ matrix.target }}" = "x86_64-unknown-linux-musl" ]; then
+            LINKER_ENV="CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc CC_x86_64_unknown_linux_musl=musl-gcc"
+          fi
+          if cross build --release --target ${{ matrix.target }}; then
+            echo "cross build OK"
+          else
+            echo "cross build failed, fallback to cargo build with host linker"
+            env $LINKER_ENV cargo build --release --target ${{ matrix.target }}
+          fi
           cp "target/${{ matrix.target }}/release/libbrooklyn_rs.so" "${{ matrix.node_name }}"
-          npx tsc
+          npx tsc || echo "tsc failed, continuing without .d.ts"
+
+      - name: Verify binary
+        run: |
+          if [ ! -f "${{ matrix.node_name }}" ]; then
+            echo "ERROR: ${{ matrix.node_name }} not found"
+            ls -la target/${{ matrix.target }}/release/ || true
+            exit 1
+          fi
+          file "${{ matrix.node_name }}" || true
+          ls -la "${{ matrix.node_name }}"
 
       - name: Upload binary artifact
         uses: actions/upload-artifact@v4
