@@ -1,16 +1,31 @@
 use bytes::BytesMut;
+use image::imageops::FilterType;
+use image::ImageFormat;
 use std::collections::HashMap;
+use std::io::Cursor;
 
 use crate::socket::frame::{encode_node, BinaryNode, NodeContent};
 use crate::socket::iq::IqManager;
 use crate::socket::noise::NoiseTransport;
 
+fn normalize_profile_jpeg(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let img = image::load_from_memory(raw).map_err(|e| e.to_string())?;
+    let square = img.resize_to_fill(640, 640, FilterType::Lanczos3);
+    let mut out = Cursor::new(Vec::with_capacity(32768));
+    square
+        .write_to(&mut out, ImageFormat::Jpeg)
+        .map_err(|e| e.to_string())?;
+    Ok(out.into_inner())
+}
+
 pub async fn set_profile_picture(
     iq: &IqManager,
     transport: &NoiseTransport,
     target_jid: Option<&str>,
-    jpeg_bytes: Vec<u8>,
+    image_bytes: Vec<u8>,
 ) -> Result<String, String> {
+    let jpeg_bytes = normalize_profile_jpeg(&image_bytes).unwrap_or(image_bytes);
+
     let mut iq_attrs = HashMap::new();
     iq_attrs.insert("to".into(), "s.whatsapp.net".into());
     iq_attrs.insert("type".into(), "set".into());
@@ -41,6 +56,36 @@ pub async fn set_profile_picture(
         }
     }
     Ok("updated".to_string())
+}
+
+pub async fn remove_profile_picture(
+    iq: &IqManager,
+    transport: &NoiseTransport,
+    target_jid: Option<&str>,
+) -> Result<(), String> {
+    let mut iq_attrs = HashMap::new();
+    iq_attrs.insert("to".into(), "s.whatsapp.net".into());
+    iq_attrs.insert("type".into(), "set".into());
+    iq_attrs.insert("xmlns".into(), "w:profile:picture".into());
+    if let Some(target) = target_jid {
+        iq_attrs.insert("target".into(), target.to_string());
+    }
+
+    let mut pic_attrs = HashMap::new();
+    pic_attrs.insert("type".into(), "image".into());
+
+    let node = BinaryNode {
+        tag: "iq".into(),
+        attrs: iq_attrs,
+        content: Some(NodeContent::Children(vec![BinaryNode {
+            tag: "picture".into(),
+            attrs: pic_attrs,
+            content: None,
+        }])),
+    };
+
+    iq.query(transport, node, 15).await?;
+    Ok(())
 }
 
 pub async fn reject_incoming_call(
