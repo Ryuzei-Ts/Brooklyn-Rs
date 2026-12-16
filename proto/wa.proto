@@ -1,0 +1,73 @@
+syntax = "proto3";
+package wa;
+
+message HandshakeMessage {
+  message ClientHello {
+    bytes ephemeral = 1;
+    bytes static = 2;
+    bytes payload = 3;
+  }
+  message ServerHello {
+    bytes ephemeral = 1;
+    bytes static = 2;
+    bytes payload = 3;
+  }
+  message ClientFinish {
+    bytes static = 1;
+    bytes payload = 2;
+  }
+  ClientHello clientHello = 2;
+  ServerHello serverHello = 3;
+  ClientFinish clientFinish = 4;
+}
+
+message ClientPayload {
+  message UserAgent {
+    enum Platform {
+      WEB = 14;
+    }
+    Platform platform = 1;
+    message AppVersion {
+      uint32 primary = 1;
+      uint32 secondary = 2;
+      uint32 tertiary = 3;
+    }
+    AppVersion appVersion = 2;
+    string mcc = 3;
+    string mnc = 4;
+    string osVersion = 5;
+    string manufacturer = 6;
+    string device = 7;
+    string osBuildNumber = 8;
+    string releaseChannel = 10;
+    string localeLanguageIso6391 = 11;
+    string localeCountryIso31661Alpha2 = 12;
+  }
+  message WebInfo {
+    string refToken = 1;
+    string version = 2;
+    enum WebSubPlatform {
+      WEB_BROWSER = 0;
+    }
+    WebSubPlatform webSubPlatform = 4;
+  }
+  uint64 username = 1;
+  bool passive = 3;
+  UserAgent userAgent = 5;
+  WebInfo webInfo = 6;
+  string pushName = 7;
+  uint32 sessionId = 9;
+  bool shortConnect = 10;
+  enum ConnectType {
+    WIFI_UNKNOWN = 1;
+  }
+  ConnectType connectType = 12;
+  enum ConnectReason {
+    USER_ACTIVATED = 1;
+  }
+  ConnectReason connectReason = 13;
+}
+
+message Message {
+  string conversation = 1;
+}
