@@ -1,7 +1,6 @@
 use flate2::read::ZlibDecoder;
 use std::io::Read;
 
-use crate::crypto::media_crypto::decrypt_media;
 use crate::crypto::signal::SignalProtocolStore;
 use crate::socket::frame::{BinaryNode, NodeContent};
 use crate::store::sqlite::SessionStore;
