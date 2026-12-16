@@ -12,7 +12,7 @@ function isMusl() {
       const lddPath = require('child_process').execSync('which ldd').toString().trim();
       return readFileSync(lddPath, 'utf8').includes('musl');
     } catch {
-      return true;
+      return false;
     }
   } else {
     const { glibcVersionRuntime } = process.report.getReport().header;
@@ -36,12 +36,16 @@ function getPlatformFile() {
       break;
     case 'linux':
       if (arch === 'x64') {
-        return isMusl() ? 'brooklyn-rs.linux-x64-musl.node' : 'brooklyn-rs.linux-x64-gnu.node';
+        if (isMusl() && existsSync(join(__dirname, 'brooklyn-rs.linux-x64-musl.node'))) {
+          return 'brooklyn-rs.linux-x64-musl.node';
+        }
+        return 'brooklyn-rs.linux-x64-gnu.node';
       }
       if (arch === 'arm64') {
-        return isMusl()
-          ? 'brooklyn-rs.linux-arm64-musl.node'
-          : 'brooklyn-rs.linux-arm64-gnu.node';
+        if (isMusl() && existsSync(join(__dirname, 'brooklyn-rs.linux-arm64-musl.node'))) {
+          return 'brooklyn-rs.linux-arm64-musl.node';
+        }
+        return 'brooklyn-rs.linux-arm64-gnu.node';
       }
       break;
   }
@@ -50,8 +54,14 @@ function getPlatformFile() {
 
 const directNode = join(__dirname, 'brooklyn-rs.node');
 if (existsSync(directNode)) {
-  nativeBinding = require(directNode);
-} else {
+  try {
+    nativeBinding = require(directNode);
+  } catch (e) {
+    loadError = e;
+  }
+}
+
+if (!nativeBinding) {
   const localFile = join(__dirname, getPlatformFile());
   try {
     if (existsSync(localFile)) {
