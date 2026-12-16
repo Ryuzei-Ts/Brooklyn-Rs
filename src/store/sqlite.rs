@@ -27,6 +27,13 @@ pub struct AuthCredentials {
     pub account_signature_key: Option<Vec<u8>>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+pub struct StoredPollInfo {
+    pub creator_jid: String,
+    pub secret: Vec<u8>,
+    pub options: Vec<String>,
+}
+
 impl SessionStore {
     pub fn new(db_path: &str) -> Result<Self, String> {
         let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
@@ -50,6 +57,19 @@ impl SessionStore {
              CREATE TABLE IF NOT EXISTS sender_keys (
                  key_id TEXT PRIMARY KEY,
                  data BLOB NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS poll_secrets (
+                 msg_id TEXT PRIMARY KEY,
+                 data BLOB NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS app_state_keys (
+                 key_id BLOB PRIMARY KEY,
+                 key_data BLOB NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS app_state_versions (
+                 collection TEXT PRIMARY KEY,
+                 version INTEGER NOT NULL,
+                 lt_hash BLOB NOT NULL
              );",
         )
         .map_err(|e| e.to_string())?;
@@ -266,6 +286,81 @@ impl SessionStore {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM pre_keys WHERE id = ?1", params![id])
             .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn save_poll_info(&self, msg_id: &str, info: &StoredPollInfo) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        let blob = serde_json::to_vec(info).map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT OR REPLACE INTO poll_secrets (msg_id, data) VALUES (?1, ?2)",
+            params![msg_id, blob],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn get_poll_info(&self, msg_id: &str) -> Option<StoredPollInfo> {
+        let conn = self.conn.lock().unwrap();
+        let blob: Vec<u8> = conn
+            .query_row(
+                "SELECT data FROM poll_secrets WHERE msg_id = ?1",
+                params![msg_id],
+                |row| row.get(0),
+            )
+            .ok()?;
+        serde_json::from_slice(&blob).ok()
+    }
+
+    pub fn save_app_state_key(&self, key_id: &[u8], key_data: &[u8]) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO app_state_keys (key_id, key_data) VALUES (?1, ?2)",
+            params![key_id, key_data],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn get_app_state_key(&self, key_id: &[u8]) -> Option<Vec<u8>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT key_data FROM app_state_keys WHERE key_id = ?1",
+            params![key_id],
+            |row| row.get(0),
+        )
+        .ok()
+    }
+
+    pub fn get_app_state_version(&self, collection: &str) -> (u64, [u8; 128]) {
+        let conn = self.conn.lock().unwrap();
+        let res: rusqlite::Result<(u64, Vec<u8>)> = conn.query_row(
+            "SELECT version, lt_hash FROM app_state_versions WHERE collection = ?1",
+            params![collection],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        );
+        if let Ok((ver, hash_vec)) = res {
+            if hash_vec.len() == 128 {
+                let mut arr = [0u8; 128];
+                arr.copy_from_slice(&hash_vec);
+                return (ver, arr);
+            }
+        }
+        (0, [0u8; 128])
+    }
+
+    pub fn save_app_state_version(
+        &self,
+        collection: &str,
+        version: u64,
+        lt_hash: &[u8; 128],
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO app_state_versions (collection, version, lt_hash) VALUES (?1, ?2, ?3)",
+            params![collection, version, &lt_hash[..]],
+        )
+        .map_err(|e| e.to_string())?;
         Ok(())
     }
 }
