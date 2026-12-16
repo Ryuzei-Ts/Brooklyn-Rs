@@ -1,13 +1,22 @@
-use bytes::{BufMut, BytesMut};
-use futures_util::{SinkExt, StreamExt};
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+use bytes::{BufMut, Bytes, BytesMut};
+use futures_util::{
+    stream::{SplitSink, SplitStream},
+    SinkExt, StreamExt,
+};
 use prost::Message;
 use snow::{Builder, TransportState};
+use std::sync::Arc;
 use tokio::net::TcpStream;
+use tokio::sync::Mutex;
 use tokio_tungstenite::{
     connect_async,
     tungstenite::{client::IntoClientRequest, Message as WsMessage},
     MaybeTlsStream, WebSocketStream,
 };
+
+use super::frame::{decode_node, BinaryNode, NodeContent};
+use crate::store::sqlite::AuthCredentials;
 
 pub mod wa_proto {
     include!(concat!(env!("OUT_DIR"), "/wa.rs"));
@@ -16,25 +25,31 @@ pub mod wa_proto {
 const NOISE_PATTERN: &str = "Noise_XX_25519_AESGCM_SHA256";
 const WA_HEADER: &[u8] = &[b'W', b'A', 6, 3];
 
-pub struct NoiseSocket {
-    ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
-    transport: TransportState,
+pub type WsWriter = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, WsMessage>;
+pub type WsReader = SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>;
+
+pub struct NoiseTransport {
+    pub writer: Arc<Mutex<WsWriter>>,
+    pub transport: Arc<Mutex<TransportState>>,
 }
 
-impl NoiseSocket {
-    pub async fn connect(client_payload: wa_proto::ClientPayload) -> Result<Self, String> {
+impl NoiseTransport {
+    pub async fn connect(
+        client_payload: wa_proto::ClientPayload,
+        creds: &AuthCredentials,
+    ) -> Result<(Self, WsReader), String> {
         let mut req = "wss://web.whatsapp.com/ws/chat"
             .into_client_request()
             .map_err(|e| e.to_string())?;
         req.headers_mut()
             .insert("Origin", "https://web.whatsapp.com".parse().unwrap());
 
-        let (mut ws, _) = connect_async(req).await.map_err(|e| e.to_string())?;
+        let (ws, _) = connect_async(req).await.map_err(|e| e.to_string())?;
+        let (mut writer, mut reader) = ws.split();
 
         let builder = Builder::new(NOISE_PATTERN.parse().unwrap());
-        let keypair = builder.generate_keypair().unwrap();
         let mut noise = builder
-            .local_private_key(&keypair.private)
+            .local_private_key(&creds.noise_private)
             .prologue(WA_HEADER)
             .build_initiator()
             .map_err(|e| e.to_string())?;
@@ -55,11 +70,12 @@ impl NoiseSocket {
         let mut init_frame = BytesMut::new();
         init_frame.put_slice(WA_HEADER);
         Self::pack_frame(&client_hello.encode_to_vec(), &mut init_frame);
-        ws.send(WsMessage::Binary(init_frame.to_vec()))
+        writer
+            .send(WsMessage::Binary(init_frame.to_vec()))
             .await
             .map_err(|e| e.to_string())?;
 
-        let server_msg = ws
+        let server_msg = reader
             .next()
             .await
             .ok_or("Socket cerrado")?
@@ -73,9 +89,7 @@ impl NoiseSocket {
         let frame_data = &raw_data[3..];
         let server_handshake =
             wa_proto::HandshakeMessage::decode(frame_data).map_err(|e| e.to_string())?;
-        let server_hello = server_handshake
-            .server_hello
-            .ok_or("Sin ServerHello")?;
+        let server_hello = server_handshake.server_hello.ok_or("Sin ServerHello")?;
 
         let mut server_in = Vec::new();
         server_in.extend_from_slice(&server_hello.ephemeral);
@@ -106,28 +120,59 @@ impl NoiseSocket {
 
         let mut finish_frame = BytesMut::new();
         Self::pack_frame(&client_finish.encode_to_vec(), &mut finish_frame);
-        ws.send(WsMessage::Binary(finish_frame.to_vec()))
+        writer
+            .send(WsMessage::Binary(finish_frame.to_vec()))
             .await
             .map_err(|e| e.to_string())?;
 
         let transport = noise.into_transport_mode().map_err(|e| e.to_string())?;
 
-        Ok(Self { ws, transport })
+        Ok((
+            Self {
+                writer: Arc::new(Mutex::new(writer)),
+                transport: Arc::new(Mutex::new(transport)),
+            },
+            reader,
+        ))
     }
 
-    pub async fn send_encrypted(&mut self, plaintext: &[u8]) -> Result<(), String> {
+    pub async fn send_encrypted(&self, plaintext: &[u8]) -> Result<(), String> {
         let mut ciphertext = vec![0u8; plaintext.len() + 16];
-        let len = self
-            .transport
-            .write_message(plaintext, &mut ciphertext)
-            .map_err(|e| e.to_string())?;
+        let len = {
+            let mut t = self.transport.lock().await;
+            t.write_message(plaintext, &mut ciphertext)
+                .map_err(|e| e.to_string())?
+        };
 
         let mut frame = BytesMut::new();
         Self::pack_frame(&ciphertext[..len], &mut frame);
-        self.ws
-            .send(WsMessage::Binary(frame.to_vec()))
+        let mut w = self.writer.lock().await;
+        w.send(WsMessage::Binary(frame.to_vec()))
             .await
             .map_err(|e| e.to_string())
+    }
+
+    pub async fn decrypt_frame(&self, raw_frame: &[u8]) -> Result<BinaryNode, String> {
+        let payload = &raw_frame[3..];
+        let mut plaintext = vec![0u8; payload.len()];
+        let len = {
+            let mut t = self.transport.lock().await;
+            t.read_message(payload, &mut plaintext)
+                .map_err(|e| e.to_string())?
+        };
+
+        let mut buf = Bytes::copy_from_slice(&plaintext[..len]);
+        decode_node(&mut buf)
+    }
+
+    pub fn build_qr_string(ref_token: &str, creds: &AuthCredentials) -> String {
+        format!(
+            "{},{},{},{}",
+            ref_token,
+            BASE64.encode(&creds.noise_public),
+            BASE64.encode(&creds.identity_public),
+            BASE64.encode(&creds.adv_secret_key)
+        )
     }
 
     fn pack_frame(data: &[u8], out: &mut BytesMut) {
@@ -136,4 +181,28 @@ impl NoiseSocket {
         out.put_u16((len & 0xFFFF) as u16);
         out.put_slice(data);
     }
+}
+
+pub fn extract_qr_ref(node: &BinaryNode) -> Option<String> {
+    if node.tag == "iq" {
+        if let Some(NodeContent::Children(children)) = &node.content {
+            for child in children {
+                if child.tag == "pair-device" {
+                    if let Some(NodeContent::Children(pair_children)) = &child.content {
+                        for item in pair_children {
+                            if item.tag == "ref" {
+                                if let Some(NodeContent::Bytes(b)) = &item.content {
+                                    return String::from_utf8(b.clone()).ok();
+                                }
+                                if let Some(NodeContent::String(s)) = &item.content {
+                                    return Some(s.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
 }
