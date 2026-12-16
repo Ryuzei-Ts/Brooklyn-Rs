@@ -55,9 +55,9 @@ pub fn build_context_info(
 pub fn wrap_view_once(msg: wa_proto::Message, view_once: bool) -> wa_proto::Message {
     if view_once {
         wa_proto::Message {
-            view_once_message_v2: Some(wa_proto::FutureProofMessage {
-                message: Some(msg),
-            }),
+            view_once_message_v2: Some(Box::new(wa_proto::FutureProofMessage {
+                message: Some(Box::new(msg)),
+            })),
             ..Default::default()
         }
     } else {
@@ -218,11 +218,11 @@ pub async fn send_encrypted_proto_message(
         fetch_and_init_sessions_batch(iq, transport, signal, store, &target_devices).await?;
 
         let dsm_proto = wa_proto::Message {
-            device_sent_message: Some(wa_proto::DeviceSentMessage {
+            device_sent_message: Some(Box::new(wa_proto::DeviceSentMessage {
                 destination_jid: normalized_to.clone(),
                 message: Some(Box::new(proto_msg.clone())),
                 phash: String::new(),
-            }),
+            })),
             ..Default::default()
         };
         let dsm_padded = encode_proto_padded(&dsm_proto);
@@ -363,7 +363,7 @@ pub fn unwrap_and_unpad_proto(raw: &[u8]) -> Result<(wa_proto::Message, Option<S
     let mut msg = wa_proto::Message::decode(&raw[..end]).map_err(|e| e.to_string())?;
     let mut dsm_destination = None;
 
-    if let Some(dsm) = msg.device_sent_message {
+    if let Some(dsm) = msg.device_sent_message.take() {
         if !dsm.destination_jid.is_empty() {
             dsm_destination = Some(dsm.destination_jid);
         }
@@ -371,11 +371,11 @@ pub fn unwrap_and_unpad_proto(raw: &[u8]) -> Result<(wa_proto::Message, Option<S
             msg = *inner;
         }
     }
-    if let Some(vo) = msg.view_once_message {
+    if let Some(vo) = msg.view_once_message.take() {
         if let Some(inner) = vo.message {
             msg = *inner;
         }
-    } else if let Some(vo2) = msg.view_once_message_v2 {
+    } else if let Some(vo2) = msg.view_once_message_v2.take() {
         if let Some(inner) = vo2.message {
             msg = *inner;
         }
