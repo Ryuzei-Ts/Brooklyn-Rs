@@ -1,0 +1,25 @@
+{
+  "name": "brooklyn-rs",
+  "version": "0.4.0",
+  "main": "wrapper/index.js",
+  "types": "wrapper/index.d.ts",
+  "napi": {
+    "name": "brooklyn-rs",
+    "triples": {
+      "defaults": true
+    }
+  },
+  "scripts": {
+    "build": "napi build --platform --release && tsc",
+    "build:debug": "napi build --platform && tsc",
+    "artifacts": "napi artifacts"
+  },
+  "devDependencies": {
+    "@napi-rs/cli": "^2.18.0",
+    "@types/node": "^22.0.0",
+    "typescript": "^5.6.0"
+  },
+  "engines": {
+    "node": ">= 18"
+  }
+}
