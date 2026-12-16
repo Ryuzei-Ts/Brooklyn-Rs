@@ -233,12 +233,30 @@ impl SessionStore {
         Ok(())
     }
 
+    pub fn delete_session(&self, jid: &str) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM sessions WHERE jid = ?1", params![jid])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub fn save_sender_key(&self, key: &str, record: &SenderKeyRecord) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
         let blob = serde_json::to_vec(record).map_err(|e| e.to_string())?;
         conn.execute(
             "INSERT OR REPLACE INTO sender_keys (key_id, data) VALUES (?1, ?2)",
             params![key, blob],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn save_pre_key(&self, id: u32, kp: &KeyPair) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        let blob = serde_json::to_vec(kp).map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT OR REPLACE INTO pre_keys (id, data) VALUES (?1, ?2)",
+            params![id, blob],
         )
         .map_err(|e| e.to_string())?;
         Ok(())
