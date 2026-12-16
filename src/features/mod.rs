@@ -1,9 +1,14 @@
+pub mod app_state_sync;
 pub mod groups;
 pub mod interactive;
 pub mod media_cdn;
+pub mod media_meta;
 pub mod messages_full;
 pub mod moderation;
 pub mod multidevice;
 pub mod newsletter;
+pub mod polls_and_lists;
 pub mod profile;
+pub mod profile_and_calls;
+pub mod retry_cache;
 pub mod sync_and_retry;
